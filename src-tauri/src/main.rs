@@ -4915,6 +4915,83 @@ fn sync_input_shapes(
     fell_back
 }
 
+/// The dictionary pop-up under the pointer's watch (`state::PopupInputWatch`): records what the
+/// X server makes of it (`platform::input_evidence`) a moment after one appears and when a press
+/// starts on it, and, once that press is let go, whether another client had the pointer grabbed.
+/// Linux X11 only (elsewhere `input_evidence` is `Null` and nothing is recorded); rare by design.
+#[cfg(target_os = "linux")]
+fn watch_popup_input(
+    handle: &tauri::AppHandle,
+    service: &Shared,
+    shapes: &HashMap<&'static str, InputShape>,
+    watch: &mut state::PopupInputWatch,
+    press: &mut Option<Value>,
+    (x, y): (f64, f64),
+    down: bool,
+) {
+    if !platform::x11_session() {
+        return;
+    }
+    // A pop-up card some window published (`Region::popup`): the overlay's own pop-ups (Yomitan's
+    // frames, 10ten's and Hachidori's shadow hosts, drawn in the overlay on X11) and the pop-up
+    // host's (lookups in the Log). The one under the pointer, else the last one; then the Yomitan
+    // API pop-up's window (which publishes none).
+    let cards: Vec<(String, Region)> = {
+        let v = service.view.lock().unwrap();
+        let hidden = !v.overlay_visible;
+        v.live_regions()
+            .into_iter()
+            .filter(|(label, _)| !(hidden && label == OVERLAY))
+            .flat_map(|(label, rects)| rects.into_iter().filter(|r| r.popup).map(move |r| (label.clone(), r)))
+            .collect()
+    };
+    let card = cards.iter().find(|(_, r)| r.contains(x, y)).or(cards.last());
+    let popup = match card {
+        Some((label, r)) => {
+            Some((label.clone(), Rect { x: r.x, y: r.y, width: r.width, height: r.height }, r.contains(x, y)))
+        }
+        None => reader::popover::top_card(x, y),
+    };
+    let Some(step) = watch.update(popup.is_some(), popup.as_ref().is_some_and(|p| p.2), down, Instant::now()) else {
+        return;
+    };
+    let evidence = |label: &str, rect: Rect, event: &str| -> Option<Value> {
+        let window = handle.get_webview_window(label)?;
+        let mut value = platform::input_evidence(&window, Some(rect));
+        let object = value.as_object_mut()?;
+        let regions = match shapes.get(label) {
+            Some(InputShape::Native { applied, failing, .. }) => {
+                json!({ "mode": "native", "applied": applied.as_ref().map(|a| a.len().saturating_sub(1)), "failing": failing })
+            }
+            Some(InputShape::Polled) => json!({ "mode": "polled" }),
+            _ => json!({ "mode": if NATIVE_INPUT_WINDOWS.contains(&label) { "unknown" } else { "whole-window" } }),
+        };
+        object.insert("check".into(), json!("popup-input"));
+        object.insert("event".into(), json!(event));
+        object.insert("popup".into(), json!(label));
+        object.insert("card".into(), json!({ "x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height }));
+        object.insert("regions".into(), regions);
+        object.insert("visible".into(), json!(window.is_visible().ok()));
+        Some(value)
+    };
+    match step {
+        state::PopupInputStep::Shown => {
+            if let Some(value) = popup.and_then(|(label, rect, _)| evidence(&label, rect, "shown")) {
+                record(handle, service, value);
+            }
+        }
+        state::PopupInputStep::Pressed => {
+            *press = popup.and_then(|(label, rect, _)| evidence(&label, rect, "press"));
+        }
+        state::PopupInputStep::Released => {
+            if let Some(mut value) = press.take() {
+                value["grab"] = platform::pointer_grab();
+                record(handle, service, value);
+            }
+        }
+    }
+}
+
 /// 16 ms native cursor poll driving overlay click-through. It does not test pixel
 /// alpha and does not wait for an unrelated foreground-app event, which is what keeps
 /// capture alive through a mouse drag.
@@ -4997,6 +5074,11 @@ fn spawn_cursor_poll(handle: tauri::AppHandle, service: Shared) {
         let mut last_popup_shift = false;
         let mut ticks: u64 = 0;
         let mut shapes: HashMap<&'static str, InputShape> = HashMap::new();
+        // X11: what the server makes of the pointer over a dictionary pop-up, now and then (#392).
+        #[cfg(target_os = "linux")]
+        let mut popup_watch = state::PopupInputWatch::default();
+        #[cfg(target_os = "linux")]
+        let mut popup_press: Option<Value> = None;
         #[cfg(target_os = "windows")]
         let mut protection: Option<(bool, usize)> = None;
         let mut gate = state::ShiftGate::default();
@@ -5165,6 +5247,8 @@ fn spawn_cursor_poll(handle: tauri::AppHandle, service: Shared) {
                 }
             }
             if let Some(platform::PointerSample { x, y, down, modifiers }) = sample {
+                #[cfg(target_os = "linux")]
+                watch_popup_input(&handle, &service, &shapes, &mut popup_watch, &mut popup_press, (x, y), down);
                 if down && !was_down {
                     reader::popover::pointer_down(&handle, x, y);
                 }

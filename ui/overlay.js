@@ -23,6 +23,7 @@ import { ReadingHold } from './reading-hold.js'
 import { installPointerDiagnostics, pointerTrace, pointerTracing } from './pointer-diagnostics.js'
 import { PopupLeave, gapBetween, inRect, lineAround } from './popup-leave.js'
 import { boundingRect } from './popup-geometry.js'
+import { popupInputNotes } from './popup-input-note.js'
 import { entryStepTarget, hotkeyKeydown, singleEntryHotkey } from './entry-step.js'
 /* eslint @typescript-eslint/explicit-function-return-type: "off" -- Plain JS runtime glue. */
 /**
@@ -212,6 +213,27 @@ const log = (value) => {
   if (hub?.log) hub.log(value)
   else void native.report(value)
 }
+
+/**
+ * Linux (#392): the real wheels and presses this window's pop-ups hear (ui/popup-input-note.js).
+ * Yomitan's pop-ups are frames that report from their own window; on this one, a point on an
+ * extension engine's pop-up (a shadow host in this document), with the state of that pop-up.
+ */
+const popupInput = popupInputNotes({
+  report: (value) => log({ ...value, window: 'overlay' }),
+  // Never in the way of the event: this module is still starting (its later `const`s are not
+  // there yet) when the first ones can arrive.
+  extra: (event) => {
+    try {
+      if (event.view && event.view !== window) return { engine: hostedEngine, frame: true }
+      if (!overPopupAt({ x: event.clientX, y: event.clientY })) return null
+      return { engine: hostedEngine, popupState: extensionPopupState() }
+    } catch {
+      return null
+    }
+  }
+})
+popupInput.watchWindow(window)
 
 /** Say what just happened on the Log's activity ticker; see scan-activity.ts for the words. */
 const activity = (post) => native.postActivity(post)
@@ -5372,7 +5394,14 @@ async function capturePopups() {
     // A popup opens and closes between two ticks of the region loop; 100 ms of
     // missing rectangle is 100 ms in which its first click is thrown away and
     // counted as a dismissal.
-    onChange: () => void publishRegions()
+    onChange: () => {
+      try {
+        watchPopupFrames()
+      } catch {
+        // Diagnostics only (#392): never in the way of the regions.
+      }
+      void publishRegions()
+    }
   }))
 }
 
@@ -5600,7 +5629,7 @@ function hitRects(readWordRects = null) {
           y: state.origin.y + rect.y,
           shift: gated
         }))
-  const add = (rect, focus, shift = false) => {
+  const add = (rect, focus, shift = false, popup = false) => {
     if (rect.width > 0 && rect.height > 0) {
       rects.push({
         x: state.origin.x + rect.x,
@@ -5608,7 +5637,8 @@ function hitRects(readWordRects = null) {
         width: rect.width,
         height: rect.height,
         focus,
-        shift
+        shift,
+        ...(popup ? { popup } : {})
       })
     }
   }
@@ -5629,7 +5659,7 @@ function hitRects(readWordRects = null) {
   // The popup is not in the light DOM; see popupRects().
   rects.push(...popupRects())
   // An extension engine's popup: a shadow host in this document, reported by its host.
-  if (extensionPopupRect) add(extensionPopupRect, true)
+  if (extensionPopupRect) add(extensionPopupRect, true, false, true)
   for (const rect of controller.hitRects()) add(rect, false)
   // The Text Hooker's card and its menu: its text is looked up, its controls pressed. The card,
   // like the words, is Shift-only while any of it is over the game; moved clear of the game it
@@ -5675,6 +5705,34 @@ function hookCardClear() {
   if (!card || !origin) return false
   const game = state.sourceBounds ?? state.info?.source_bounds ?? null
   return clearOfGame({ x: origin.x + card.left, y: origin.y + card.top, width: card.width, height: card.height }, game)
+}
+
+function watchPopupFrames() {
+  for (const root of livePopups) {
+    for (let popup = root; popup; popup = popup.child ?? null) popupInput.watchWindow(popup._frame?.contentWindow)
+  }
+}
+
+/**
+ * What an extension engine's pop-up looks like to the pointer, for the diagnostics: its container's
+ * classes (10ten marks its mode there: `ghost` and `static` pop-ups take no pointer, `interactive`
+ * ones scroll) and the window's computed `pointer-events`. Null without one.
+ */
+function extensionPopupState() {
+  try {
+    const selector = extensionHost()?.descriptor?.popupSelector
+    const host = selector ? document.querySelector(selector) : null
+    const root = host?.shadowRoot ?? host
+    const container = root?.querySelector?.('.container') ?? null
+    const inner = root?.querySelector?.('.window') ?? null
+    return {
+      classes: container ? [...container.classList].slice(0, 8) : null,
+      pointerEvents: inner ? getComputedStyle(inner).pointerEvents : null,
+      overflows: inner ? inner.scrollHeight > inner.clientHeight : null
+    }
+  } catch {
+    return null
+  }
 }
 
 /** Whether a point (overlay coordinates) is on a dictionary pop-up in this window. */

@@ -41,6 +41,7 @@
 import './install-pointer-dedupe.js'
 import { anchorViewport, asEdges, boundsOf, chainWindow, fitsIn, insetIn, withExtent } from './popup-geometry.js'
 import { entryStepTarget, hotkeyKeydown, singleEntryHotkey } from './entry-step.js'
+import { popupInputNotes } from './popup-input-note.js'
 
 const LABEL = 'popup-host'
 const core = window.__TAURI__?.core
@@ -281,6 +282,7 @@ async function relayout() {
     const frame = frameOf(popup)
     frame.style.left = `${left + SHADOW_PAD}px`
     frame.style.top = `${top + SHADOW_PAD}px`
+    inputNotes.watchWindow(frame.contentWindow)
   }
   const padded = {
     x: container.x - SHADOW_PAD,
@@ -311,13 +313,16 @@ async function relayout() {
       rects: gnomeBridge
         ? visible
             .filter(([popup]) => container === whole || popup === newest)
-            .map(([, rect]) => ({ ...rect, focus: true }))
-        : [{ ...container, focus: true }]
+            .map(([, rect]) => ({ ...rect, focus: true, popup: true }))
+        : [{ ...container, focus: true, popup: true }]
     })
   } catch (error) {
     report({ check: 'popup-host-place-failed', error: String(error?.message ?? error) })
   }
 }
+
+/** Linux (#392): the real wheels and presses the pop-up frames hear (ui/popup-input-note.js). */
+const inputNotes = popupInputNotes({ report })
 
 /** Coalesce: several popups in one chain settle within the same task. */
 function scheduleRelayout() {

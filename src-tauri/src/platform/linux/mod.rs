@@ -65,8 +65,8 @@ mod x11;
 
 use rules::{Backend, Session};
 pub use window::{
-    activate_process, activate_self, activate_window, bounds, inspect, make_panel, order_front, panel_cursor,
-    panel_pointer, place, promote_to_key, set_input_regions,
+    activate_process, activate_self, activate_window, bounds, input_evidence, inspect, make_panel, order_front,
+    panel_cursor, panel_pointer, place, pointer_grab, promote_to_key, set_input_regions,
 };
 pub use workspace::observe_workspace;
 

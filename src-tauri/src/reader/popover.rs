@@ -184,6 +184,16 @@ pub fn covers(x: f64, y: f64) -> bool {
     level_at(x, y).is_some()
 }
 
+/// The topmost visible pop-up: its window's label and its card (desktop points), and whether the
+/// point is on that card. For the diagnostics of a pop-up the pointer cannot use (#392).
+#[cfg(target_os = "linux")]
+pub fn top_card(x: f64, y: f64) -> Option<(String, kimochi_capture::Rect, bool)> {
+    let level = top_visible_level()?;
+    let (cx, cy, w, h) = CARDS.lock().unwrap_or_else(|p| p.into_inner())[level]?;
+    let over = level_at(x, y).is_some_and(|(at, _)| at == level);
+    Some((label(level), kimochi_capture::Rect { x: cx, y: cy, width: w, height: h }, over))
+}
+
 /// Where a visible `reader-popup*` window currently sits in desktop points (window bounds
 /// including shadow margins), for `window_bounds` on Wayland where GTK reports `(0, 0)`.
 #[cfg(target_os = "linux")]
