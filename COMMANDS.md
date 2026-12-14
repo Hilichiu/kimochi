@@ -266,9 +266,10 @@ rather than showing the previous session's selection.
 
 | Command | Signature |
 | --- | --- |
-| `source_catalog` | `() -> [{id, kind, name, app, bounds, on_screen, icon?}]` |
+| `source_catalog` | `({quiet?: boolean}?) -> [{id, kind, name?, app?, bounds?, on_screen?, icon?}]` |
 | `source_icon` | `({appName}) -> {icon: string|null}` |
 | `source_thumbnail` | `({sourceId}) -> {url}` |
+| `source_live_thumbnail` | `({sourceId, lastToken?: string}) -> {url, width, height, token} or {unchanged: true, token} or {url: null}` |
 | `source_preview` | `({sourceId}) -> {url, width, height}` |
 | `commit_source` | `({sourceId, crop}) -> {sourceId, crop, key}` |
 | `commit_anki_crop` | `({sourceId, crop: Crop\|null}) -> {sourceId, crop, key}` |
@@ -304,9 +305,16 @@ capture-core's `macos:window:{id}:{pid}` rather than on an application name. Sel
 the picker or the overlay would capture our own interface and feed OCR its own output.
 
 `source_catalog` reads display/window-server metadata only; its `icon` field is null.
-It excludes Kimochi, offscreen/minimized windows, nonzero window layers, empty titles,
+With `quiet: true`, auto-hook receives only `id` and `kind` in picker order. The poll writes
+no evidence or view log.
+The catalog excludes Kimochi, minimized windows, nonzero window layers, empty titles,
 and surfaces smaller than 80 × 60 desktop points. Capture still resolves a fresh
 ScreenCaptureKit source by ID. Icons and thumbnails never block the catalog.
+
+`source_live_thumbnail` returns the sidebar’s PNG data URL and an opaque token. Pass the
+last token only while the caller retains that image. Matching pixels and dimensions let
+the reply omit the image. Omit the token on mount or after losing the image. Gaming Mode
+can return `{url: null}` while the sidebar is hidden.
 
 `source_icon` is best-effort, requested lazily for visible cards and resolved in-process by matching the owning application against
 `NSRunningApplication` localized names and encoding its closest icon representation to
