@@ -2333,6 +2333,10 @@ async fn capture_frame(
         let mut frame = frame;
         blank_own_windows(&app, &request.source_id, &mut frame);
 
+        let info = serde_json::to_value(platform::desktop_frame_info(&frame.info)).map_err(|e| e.to_string())?;
+        let image = Image::captured(frame, info.clone());
+        let frame = image.frame().expect("a captured image retains its frame");
+
         let mut observation = Value::Null;
         let mut observer_error = Value::Null;
         let mut observer_unsupported = false;
@@ -2349,7 +2353,8 @@ async fn capture_frame(
         let (mut fingerprint_ms, mut observe_ms) = (0.0, 0.0);
         if observe.unwrap_or(false) {
             let clock = std::time::Instant::now();
-            fingerprint = Value::from(kimochi_capture::hash::content_fingerprint(&frame));
+            let key = kimochi_capture::hash::content_key(&frame);
+            fingerprint = Value::from(format!("{key:016x}"));
             fingerprint_ms = clock.elapsed().as_secs_f64() * 1000.0;
             if read_if_still.as_deref().is_some_and(|still| fingerprint.as_str() != Some(still)) {
                 observer_skipped = true;
@@ -2367,7 +2372,7 @@ async fn capture_frame(
                 let language = language::current(&service.settings);
                 observer.select(text_observer::engine_for(observer_engine.as_deref(), &language.code));
                 let clock = std::time::Instant::now();
-                let observed = observer.observe(&frame, OBSERVE_TIMEOUT);
+                let observed = observer.observe_captured(&image, key, OBSERVE_TIMEOUT);
                 observe_ms = clock.elapsed().as_secs_f64() * 1000.0;
                 match observed {
                     Ok(read) => {
@@ -2409,7 +2414,6 @@ async fn capture_frame(
             }
         }
 
-        let info = serde_json::to_value(platform::desktop_frame_info(&frame.info)).map_err(|e| e.to_string())?;
         // The watcher's own reading of these pixels, for a scan of this frame by the same engine.
         let observed = match (&observation, fingerprint.as_str()) {
             (Value::Object(_), Some(fingerprint)) => text_observer::scan_for(fingerprint),
@@ -2422,7 +2426,7 @@ async fn capture_frame(
         // of three.
         let (id, pinned, released_prev) = {
             let mut images = service.images.lock().unwrap();
-            let id = images.put_latest(Image::captured(frame, info.clone()).with_observed(observed));
+            let id = images.put_latest(image.with_observed(observed));
             let released_prev = release_prev.is_some_and(|prev| images.release_candidate(prev, &owner));
             let pinned = pin.unwrap_or(false) && images.pin_candidate(id, &owner);
             (id, pinned, released_prev)
