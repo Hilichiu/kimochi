@@ -2263,7 +2263,7 @@ const OBSERVE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// A Display source never reads Kimochi's own windows: they are blanked in the frame before
 /// anything looks at it (`cover::blank_own_windows`).
 fn blank_own_windows(app: &tauri::AppHandle, source_id: &str, frame: &mut kimochi_capture::Frame) {
-    if !kimochi_capture::SourceId::parse(source_id).is_some_and(|id| id.is_display()) {
+    if !shows_own_windows(source_id, cfg!(target_os = "macos")) {
         return;
     }
     let info = &frame.info;
@@ -2283,6 +2283,14 @@ fn blank_own_windows(app: &tauri::AppHandle, source_id: &str, frame: &mut kimoch
         cover::own_rects()
     };
     cover::blank_own_windows(&mut frame.pixels, width, height, &bounds, full, crop, &own);
+}
+
+/// Whether a capture of `source_id` can have Kimochi's own windows in it: a display's, except on
+/// macOS (`compositor_excludes`), where ScreenCaptureKit composites the display without them
+/// (`capture-core/src/macos.rs`, `resolve`). What is in their place there is whatever is behind or
+/// in front of them, so blanking it erased the app being read (#428).
+fn shows_own_windows(source_id: &str, compositor_excludes: bool) -> bool {
+    !compositor_excludes && kimochi_capture::SourceId::parse(source_id).is_some_and(|id| id.is_display())
 }
 
 #[allow(clippy::too_many_arguments)] // Preserve the existing flat IPC arguments.
@@ -5746,6 +5754,17 @@ fn spawn_focus_watch(handle: tauri::AppHandle, service: Shared) {
                 .unwrap_or_else(desktop);
             #[cfg(not(target_os = "linux"))]
             let current = desktop();
+            // Whose window is on top on the display being read: the frontmost application can be
+            // one with no window there (a menu-bar utility, an app on another monitor) (#428).
+            #[cfg(target_os = "macos")]
+            let current = SourceFocus {
+                display_app: watching
+                    .as_deref()
+                    .and_then(SourceId::parse)
+                    .filter(|id| id.is_display() && id.is_local())
+                    .and_then(|id| platform::display_front_pid(id.handle_u32()?, own_pid)),
+                ..current
+            };
             if previous != Some(current) {
                 previous = Some(current);
                 service.view.lock().unwrap().source_focus = current;
@@ -6105,6 +6124,16 @@ mod tests {
         // Turned off by the reader (excludeOverlayFromCapture): nothing hides, for any source.
         assert!(!super::needs_capture_protection(Some("windows:display:0x10001"), false));
         assert!(!super::needs_capture_protection(None, false));
+    }
+
+    #[test]
+    fn a_mac_display_frame_is_never_blanked() {
+        // Kimochi's window behind the app being read is where that app is: blanking it left a hole
+        // in place of the app (#428). ScreenCaptureKit has already left Kimochi out.
+        assert!(!super::shows_own_windows("macos:display:1", true));
+        assert!(super::shows_own_windows("windows:display:0x10001", false));
+        assert!(!super::shows_own_windows("windows:window:0x1A2B:42", false));
+        assert!(!super::shows_own_windows("macos:window:723:67278", true));
     }
     #[test]
     fn onboarding_requires_an_explicit_completion_flag() {
