@@ -8,6 +8,7 @@ Headings inside a version are optional: `### Added`, `### Changed`, `### Fixed`,
 
 ## [Unreleased]
 
+- ⌨️ **Shortcuts & Controls** now lists every command in one place, grouped as Scan, Read, Pause and Open, each with its keys and controller button. Commands that used to be tucked away in the radial menu's editor, like **Read along**, are right there in the list. The radial menu's editor sets the same shortcuts, and **Quick Shot** can now go in the radial menu too. The menu holds up to 8 items, and shows how full it is.
 - 🖼️ Card screenshots now lose the **black bars** around a game that doesn't fill the screen: letterbox bars above and below, pillarbox bars beside a 4:3 game, or both, as around a 3DS game's two screens. Dark scenes and fades stay whole. It's on by default; turn it off with **Crop black bars** in Settings → Anki → Card enhancement. Thanks to 7.hoshi for the idea!
 - 🎮 On Windows, Kimochi now reads the **DualSense** directly over USB and Bluetooth, including while Steam is running or a game has focus. You can bind the touchpad click and, when the controller sends it, the mic button. Thanks to @Zureteiru!
 - 🐧 On Niri and Hyprland, the overlay follows more game windows when you move them, including Niri windows in Flatpak. On older Niri versions, switch the game to a floating window to see the overlay.
