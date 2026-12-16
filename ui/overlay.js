@@ -46,7 +46,7 @@ import { entryStepTarget, hotkeyKeydown, singleEntryHotkey } from './entry-step.
  */
 
 import { displayAfterLayout, mapAnnotations, sourceDisplay, toOverlayLocal } from './geometry.js'
-import { hoverLookupApplies, scanPointerInit, withHoverKey } from './scan-input.js'
+import { hoverHoldsShift, hoverLookupApplies, scanPointerInit, withHoverKey } from './scan-input.js'
 import { effectiveLookupKey, isLookupButton, lookupButtonsBit } from './lookup-key.js'
 import { groupTextAnnotations, visibleAnnotations } from './annotations.js'
 import { japaneseFilterOf } from './japanese-text.js'
@@ -133,6 +133,7 @@ import { createSoundPlayer, outcomeSound, soundKind, soundKindOn } from './sound
 import * as native from './native.js'
 import { cropFor } from './crop-geometry.js'
 import { createReadingPause } from './reading-pause.js'
+import { isRealPointer } from './real-pointer.js'
 import { waitForYomitanBackend } from './yomitan-backend-ready.js'
 
 let waylandDisabled = false
@@ -192,6 +193,10 @@ function tentenBareHover() {
 /** Tell the extension host whether 10ten hovers by itself; it does nothing when unchanged. */
 function syncTentenBareHover() {
   window.__kimochiExtensionHost?.bareHover?.(tentenBareHover())
+}
+/** `hoverHoldsShift` (ui/scan-input.ts), as the overlay is now. */
+function hoverHoldsShiftNow() {
+  return hoverHoldsShift({ lookupOnHover, tentenBare: tentenBareHover() })
 }
 /** Linux on Wayland (`caps.session.backend`). */
 let waylandSession = false
@@ -6560,7 +6565,7 @@ const capabilitiesReady = native.watchCapabilities(async (caps) => {
     const { installLinuxScanInput } = await import('/spike/linux-scan-input.js')
     // Where nothing can report Shift to the overlay (KDE Plasma without Legacy X11 App Support),
     // its text looks up on hover. Asked live: the Shift feed can come up after startup.
-    await installLinuxScanInput(window, { passive: true, hover: () => lookupOnHover })
+    await installLinuxScanInput(window, { passive: true, hover: hoverHoldsShiftNow })
     window.addEventListener(
       'pointerdown',
       (event) => {
@@ -6573,7 +6578,7 @@ const capabilitiesReady = native.watchCapabilities(async (caps) => {
     window.addEventListener(
       'pointermove',
       (event) => {
-        if (event.isTrusted && event.buttons === 0) surfaceButtonDown = false
+        if (isRealPointer(event) && event.buttons === 0) surfaceButtonDown = false
       },
       true
     )
@@ -6789,7 +6794,7 @@ for (const type of [
   window.addEventListener(
     type,
     (event) => {
-      if (!event.isTrusted || !nativeGamescope || !controller || controller.mode === 'idle') return
+      if (!isRealPointer(event) || !nativeGamescope || !controller || controller.mode === 'idle') return
       event.stopImmediatePropagation()
       if (event.cancelable) event.preventDefault()
     },
@@ -6885,8 +6890,10 @@ let lastRealModifiers = null
 window.addEventListener(
   'pointermove',
   (event) => {
-    if (!event.isTrusted) return
+    if (!isRealPointer(event)) return
     lastRealPointer = performance.now()
+    // Where no native pointer feed runs (Niri), the only place 10ten learns it hovers by itself.
+    syncTentenBareHover()
     // On a Wayland layer surface (keyboard=NONE), real pointermove events omit Shift, but
     // host/linux-scan-input.js synchronously patches shiftKey onto them while Shift is held and
     // the pointer is inside the layer; reflecting that here lets real moves lead instead of firing
@@ -6900,7 +6907,8 @@ window.addEventListener(
       metaKey: event.metaKey
     }
     // The box under a real pointer is lit before the engine sees the event (`flushPointer`):
-    // this listener is the window's first, registered before any content script.
+    // this listener is registered before any content script. It may come before or after
+    // host/linux-scan-input.js, whose corrected copy counts as real too (`isRealPointer`).
     if (extensionHosted && !controller.drivesLookups) {
       renderer.setPointer(event.clientX, event.clientY)
       renderer.flushPointer()
@@ -6913,7 +6921,7 @@ window.addEventListener(
 window.addEventListener(
   'mousemove',
   (event) => {
-    if (event.isTrusted) rekeyForHover(event)
+    if (isRealPointer(event)) rekeyForHover(event)
   },
   true
 )
@@ -7172,7 +7180,7 @@ let lastMouseMove = null
 window.addEventListener('mousemove', (event) => {
   // Real moves only (synthetic moves dispatched for extension engines are already handled above),
   // coalesced to once per frame using cached word rects to prevent per-move layout thrashing.
-  if (!event.isTrusted) return
+  if (!isRealPointer(event)) return
   lastMouseMove = { x: event.clientX, y: event.clientY }
   if (mouseMoveHoldFrame !== null) return
   mouseMoveHoldFrame = requestAnimationFrame(() => {
