@@ -273,7 +273,7 @@ export default class KimochiOverlay extends Extension {
             }
             if (event.type() === Clutter.EventType.BUTTON_PRESS) {
                 const [x, y] = event.get_coords();
-                this._outsidePress(x, y);
+                this._outsidePress(x, y, event.get_state());
             }
             return Clutter.EVENT_PROPAGATE;
         });
@@ -364,7 +364,21 @@ export default class KimochiOverlay extends Extension {
         });
     }
 
-    _outsidePress(x, y) {
+    _outsidePress(x, y, mods = 0) {
+        // A pop-up drawn in the annotation surface itself (Hachidori's, 10ten's): a press anywhere
+        // but on it (or on what the client keeps with it: the card's menu) closes it, on the game
+        // or anywhere else, in one click. The surface's own click handling missed some (a press
+        // that went to the game, or that focused the surface and lost it again). Not with Shift:
+        // that press looks a word up, and the new pop-up must not be closed behind it.
+        const own = this._surfacePopup;
+        if (own?.length) {
+            if (mods & Clutter.ModifierType.SHIFT_MASK) return;
+            if (own.some(r => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height))
+                return;
+            this._surfacePopup = null;
+            this._bus.emit_signal('Dismiss', null);
+            return;
+        }
         if (!this._nativePopup?.get_compositor_private()?.get_paint_visibility()) return;
         const rects = this._popupRects ?? [this._nativePopup.get_frame_rect()];
         if (rects.some(r => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)) {
@@ -385,12 +399,15 @@ export default class KimochiOverlay extends Extension {
         this._paintHighlight();
     }
 
+    _popupUp() {
+        return Boolean(
+            this._surfacePopup?.length ||
+            this._nativePopup?.get_compositor_private()?.get_paint_visibility()
+        );
+    }
+
     _watchPopupButtons() {
-        if (
-            this._buttonTimer ||
-            !this._nativePopup?.get_compositor_private()?.get_paint_visibility()
-        )
-            return;
+        if (this._buttonTimer || !this._popupUp()) return;
         const mask =
             Clutter.ModifierType.BUTTON1_MASK |
             Clutter.ModifierType.BUTTON2_MASK |
@@ -399,13 +416,13 @@ export default class KimochiOverlay extends Extension {
         // Only the small visible dictionary needs this cadence. Ordinary client
         // presses bypass Shell actor events and can be shorter than a frame.
         this._buttonTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2, () => {
-            if (!this._nativePopup?.get_compositor_private()?.get_paint_visibility()) {
+            if (!this._popupUp()) {
                 this._buttonTimer = null;
                 return GLib.SOURCE_REMOVE;
             }
             const [x, y, mods] = global.get_pointer();
             const buttons = mods & mask;
-            if (buttons && !this._buttons) this._outsidePress(x, y);
+            if (buttons && !this._buttons) this._outsidePress(x, y, mods);
             this._buttons = buttons;
             return GLib.SOURCE_CONTINUE;
         });
@@ -459,7 +476,7 @@ export default class KimochiOverlay extends Extension {
                     .map(a => a.meta_window)
                     .find(w => String(w.get_id()) === id);
                 if (!win) throw new Error('That window has closed');
-                this._bindTracked(win, sender, data.sourceId, false, 'native', win.get_pid());
+                this._bindTracked(win, sender, data.sourceId, false, 'native', callerPid(sender));
                 invocation.return_value(
                     new GLib.Variant('(s)', [JSON.stringify(this._trackedStatus())])
                 );
@@ -674,7 +691,7 @@ export default class KimochiOverlay extends Extension {
         if (win) {
             this._bindTracked(win, p.owner, p.sourceId, true, 'manual', p.pid);
         }
-        this._hideButton.visible = this._words.length > 0;
+        this._syncHideButton();
         this._bus?.emit_signal(
             'TrackResult',
             new GLib.Variant('(s)', [
@@ -1443,7 +1460,7 @@ export default class KimochiOverlay extends Extension {
         this._cropGroup = null;
         this._cropShades = null;
         this._cropBox = null;
-        this._hideButton.visible = this._words.length > 0;
+        this._syncHideButton();
         this._group.visible = !this._suspended && this._controlVisible();
         // Release Shell key focus before returning input to the previous application.
         global.stage.set_key_focus(null);
@@ -1514,6 +1531,15 @@ export default class KimochiOverlay extends Extension {
                         : 'background-color: transparent; border: 0; border-radius: 3px;'
                 );
         });
+    }
+
+    // "Hide Kimochi" is up while there is anything to hide: words, or a surface showing the
+    // client's own content without any (the Text Hooker's card). The surface is shown only while
+    // the button is (`_controlVisible`), so the card needs it too.
+    _syncHideButton() {
+        // Not yet made, or already destroyed (`disable` finishes the surface too).
+        if (!this._hideButton) return;
+        this._hideButton.visible = this._words.length > 0 || Boolean(this._surface?.content);
     }
 
     _controlVisible() {
@@ -1797,7 +1823,15 @@ export default class KimochiOverlay extends Extension {
                 return;
             }
             const suspended = this._suspended;
-            this._clear();
+            // The same client publishing its source again (a new reading, a word changed): its
+            // surface and pop-up stay. Finishing the surface hid Kimochi's overlay window, and the
+            // Text Hooker's card with it, until the client opened it again a moment later: a blink
+            // with every reading, three a second under a game's blinking text cursor.
+            const again =
+                this._owner === sender &&
+                this._sourceKind === data.sourceKind &&
+                this._sourceId === data.sourceId;
+            this._clear(again ? 'republish' : 'replace-or-disable', {keepSurface: again});
             this._suspended = suspended;
             this._payload = payload;
             this._owner = sender;
@@ -1834,7 +1868,7 @@ export default class KimochiOverlay extends Extension {
                 actor.set_size(w.width, w.height);
                 this._group.add_child(actor);
             }
-            this._hideButton.visible = words.length > 0;
+            this._syncHideButton();
             this._group.visible = !this._suspended && !this._surface && this._controlVisible();
             invocation.return_value(null);
         } catch (e) {
@@ -1869,6 +1903,27 @@ export default class KimochiOverlay extends Extension {
                 invocation.return_value(new GLib.Variant('(s)', [JSON.stringify({closed: true})]));
                 return;
             }
+            // Where the surface's own pop-up is (desktop points), and what goes with it; none once
+            // it closes. Presses outside it close it (`_outsidePress`).
+            if (data.operation === 'popup') {
+                if (!this._surface || this._surface.owner !== sender)
+                    throw new Error('Open the annotation surface before its pop-up');
+                const rects = Array.isArray(data.rects) ? data.rects.slice(0, 16) : [];
+                if (
+                    !rects.every(r =>
+                        ['x', 'y', 'width', 'height'].every(
+                            k => Number.isFinite(r?.[k]) && Math.abs(r[k]) <= 1000000
+                        )
+                    )
+                )
+                    throw new Error('Invalid pop-up rectangles');
+                this._surfacePopup = rects.length ? rects : null;
+                this._watchPopupButtons();
+                invocation.return_value(
+                    new GLib.Variant('(s)', [JSON.stringify({popup: rects.length})])
+                );
+                return;
+            }
             if (
                 data.operation !== 'open' ||
                 this._owner !== sender ||
@@ -1899,9 +1954,12 @@ export default class KimochiOverlay extends Extension {
             Object.assign(this._surface, {
                 sourceId: data.sourceId,
                 sourceKind: data.sourceKind,
+                // Something of the client's own to show without any words (the Text Hooker's card).
+                content: data.content === true,
                 rect: {x: monitor.x, y: monitor.y, width: monitor.width, height: monitor.height},
                 updated: GLib.get_monotonic_time()
             });
+            this._syncHideButton();
             if (this._controller?.mode !== 'words') this._group.hide();
             this._syncSurface();
             invocation.return_value(
@@ -1920,6 +1978,8 @@ export default class KimochiOverlay extends Extension {
     _finishSurface() {
         this._surface?.window?.get_compositor_private()?.hide();
         this._surface = null;
+        this._surfacePopup = null;
+        this._syncHideButton();
         this._surfacePointer = null;
         this._surfacePointerTime = 0;
     }
@@ -1968,7 +2028,7 @@ export default class KimochiOverlay extends Extension {
             !Main.sessionMode.isLocked &&
             !Main.sessionMode.isGreeter &&
             !Main.overview.visible &&
-            this._words.length > 0 &&
+            (this._words.length > 0 || Boolean(s.content)) &&
             this._controlVisible() &&
             (s.sourceKind === 'screen' ||
                 (tracked?.sourceId === s.sourceId && this._trackedVisible));
@@ -2452,14 +2512,14 @@ export default class KimochiOverlay extends Extension {
         invocation.return_value(new GLib.Variant('(b)', [hadAnnotations]));
     }
 
-    _clear(reason = 'replace-or-disable') {
+    _clear(reason = 'replace-or-disable', {keepSurface = false} = {}) {
         this._lastClearReason = reason;
-        this._finishSurface();
+        if (!keepSurface) this._finishSurface();
         if (this._ownerWatch) Gio.bus_unwatch_name(this._ownerWatch);
         this._ownerWatch = null;
         this._suspended = false;
         this._serial = (this._serial ?? 0) + 1;
-        if (this._popupSourceKind === 'desktop') {
+        if (!keepSurface && this._popupSourceKind === 'desktop') {
             this._bus?.emit_signal('Dismiss', null);
             this._nativePopup?.get_compositor_private()?.hide();
             this._placement = this._nativePopup = null;

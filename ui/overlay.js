@@ -1527,6 +1527,9 @@ let lastVisibilityTrace = null
 function draw() {
   publishTextBoxes()
   if (waylandDisabled) {
+    // The card is this page's own on GNOME too: a change to it (its style, size, Show the card)
+    // shows now, not with the next line.
+    syncHookCard()
     if (!gnomeOverlay?.shared) renderer.clear()
     void gnomeOverlay?.update()
     return
@@ -2573,6 +2576,9 @@ function syncHookCard() {
   hook.card.show(view && { ...view, glide })
   const signature = JSON.stringify(hook.card.rects())
   if (signature !== hook.cardRect) {
+    // GNOME keeps the WebView up for the card even with no OCR text: tell the Shell it came or went.
+    if (waylandDisabled && Boolean(signature !== '[]') !== Boolean(hook.cardRect && hook.cardRect !== '[]'))
+      void gnomeOverlay?.update()
     hook.cardRect = signature
     void publishRegions()
   }
@@ -6354,6 +6360,50 @@ async function publishRegions(readWordRects = null) {
   }
 }
 
+/**
+ * Each tick: tell the GNOME Shell where an engine's pop-up drawn here is, so a press anywhere
+ * outside it closes it (gnome-overlay.js `popup`); and once any pop-up has closed, by whatever
+ * path, take away what the lookup selected (`clearLookupMarks`).
+ */
+let popupWasUp = false
+function syncPopupClose() {
+  const up = popupShown() || remoteReadingPopup || Boolean(extensionPopupRect)
+  if (popupWasUp && !up) clearLookupMarks()
+  popupWasUp = up
+  if (!gnomeOverlay?.shared || !state.origin) return
+  const at = (r) => ({
+    x: state.origin.x + (r.x ?? r.left),
+    y: state.origin.y + (r.y ?? r.top),
+    width: r.width,
+    height: r.height
+  })
+  const rects = []
+  if (extensionPopupRect) {
+    rects.push(at(extensionPopupRect))
+    // What is pressed with the pop-up up without closing it: the card's menu, the hint bar's ×.
+    const [, menu] = hook.card?.rects() ?? []
+    if (menu) rects.push(at(menu))
+    for (const rect of hints.rects()) rects.push(at(rect))
+  }
+  gnomeOverlay.popup(rects)
+}
+
+/**
+ * What a lookup left marked once its pop-up has closed: the selection the engine made of the word
+ * (Hachidori and Yomitan select it), and the engines' own highlights of it. Every engine, every
+ * way a pop-up closes: a mark that outlived its pop-up stayed until the next click.
+ */
+function clearLookupMarks() {
+  window.getSelection()?.removeAllRanges()
+  for (const name of MATCH_HIGHLIGHTS) {
+    try {
+      globalThis.CSS?.highlights?.get(name)?.clear()
+    } catch {
+      // A browser without the Highlight API has nothing to clear.
+    }
+  }
+}
+
 function startRegionLoop() {
   setInterval(() => {
     void refreshLayerPointer()
@@ -6364,6 +6414,7 @@ function startRegionLoop() {
     const readWordRects = () => (wordRects ??= renderer.hitRects({ x: 0, y: 0 }))
     syncReadingHold(readWordRects)
     syncHints(readWordRects)
+    syncPopupClose()
     void publishRegions(readWordRects)
   }, 100)
 }
@@ -6622,7 +6673,8 @@ const capabilitiesReady = native.watchCapabilities(async (caps) => {
         state,
         () => !state.regionSelecting && (gnomeControllerWords || (overlayTextOn() && state.flags.overlayVisible)),
         log,
-        { renderer, setting }
+        // The Text Hooker's card is in this WebView: it stays up for the card with no OCR text.
+        { renderer, setting, ownContent: () => (hook.card && !hook.card.element.hidden ? hookSource() : null) }
       )
       const { installLinuxScanInput } = await import('/spike/linux-scan-input.js')
       await installLinuxScanInput(window, { passive: true })
@@ -7136,7 +7188,18 @@ listenAtStartup('pointer', ({ payload }) => {
     noteScanFeed(payload, true)
     return
   }
-  if (init) {
+  // 10ten closes a pop-up its key opened on the next move without the key (its "Show popup" key,
+  // Shift in Kimochi, engines.js `tenten-hold-shift`): letting go of Shift to move to the pop-up
+  // often closed it on the way. Kimochi closes a pop-up on a click away, as it does Hachidori's,
+  // so 10ten hears no keyless move while its pop-up is up (its own moves over the pop-up reach it
+  // directly). With the key held again, moves look up as before.
+  const tentenKeepsPopup =
+    init &&
+    !gateOpen &&
+    extensionPopupRect &&
+    !tentenBareHover() &&
+    window.__kimochiExtensionHost?.descriptor?.id === 'tenten'
+  if (init && !tentenKeepsPopup) {
     // Yomitan reads only the coordinates. The extension engines also look at the event's target,
     // so theirs is dispatched at the element under the point (it bubbles to window either way).
     if (extensionHosted) renderer.flushPointer()

@@ -818,3 +818,190 @@ test('a Yomitan API pop-up that Mutter activates as it maps hands the focus back
   for (const fn of idle.splice(0)) fn()
   assert.equal(activated, 1)
 })
+
+test('a new reading from the same client keeps its surface and pop-up up; another source closes them', () => {
+  const { o, context } = shellFixture()
+  const signals = []
+  o._bus = { emit_signal: (name) => signals.push({ name }) }
+  context.Main.panel = { get_paint_visibility: () => false, height: 32 }
+  context.Main.layoutManager.primaryMonitor = context.Main.layoutManager.monitors[0]
+  context.Gio = {
+    DBus: { session: {} },
+    BusNameWatcherFlags: { NONE: 0 },
+    bus_watch_name_on_connection: () => 1,
+    bus_unwatch_name() {}
+  }
+  context.St = {
+    Widget: class {
+      set_position() {}
+      set_size() {}
+    }
+  }
+  o._group = { add_child() {}, destroy_all_children() {}, visible: false }
+  o._hideButton = { visible: false, hide() {} }
+  let hidden = 0
+  const window = { get_compositor_private: () => ({ hide: () => hidden++ }) }
+  const inv = {
+    get_sender: () => ':1.2',
+    return_value() {},
+    return_dbus_error(_n, message) {
+      throw new Error(message)
+    }
+  }
+  const present = (sourceId, frameId) =>
+    o.PresentAsync(
+      [
+        JSON.stringify({
+          sourceKind: 'screen',
+          sourceId,
+          frameId,
+          words: [{ x: 10, y: 50, width: 20, height: 20, text: '試' }]
+        })
+      ],
+      inv
+    )
+  present('portal:display:1', 1)
+  o._surface = { owner: ':1.2', sourceKind: 'screen', sourceId: 'portal:display:1', window }
+  o._popupSourceKind = 'desktop'
+  // A blinking text cursor: the words change with each reading.
+  present('portal:display:1', 2)
+  present('portal:display:1', 3)
+  assert.ok(o._surface, 'the surface stays')
+  assert.equal(hidden, 0, 'the overlay window is never hidden')
+  assert.equal(signals.filter((s) => s.name === 'Dismiss').length, 0, 'the pop-up stays')
+  present('portal:display:2', 4)
+  assert.equal(o._surface, null)
+  assert.equal(hidden, 1)
+})
+
+test('the surface stays up with no words while the client has its own content (the Text Hooker card)', () => {
+  const { o } = shellFixture()
+  o._words = []
+  o._surface = { sourceKind: 'screen', sourceId: 'portal:display:1', rect: { x: 0, y: 0, width: 1000, height: 800 } }
+  assert.equal(o._surfaceState().visible, false)
+  o._surface.content = true
+  assert.equal(o._surfaceState().visible, true)
+})
+
+test('"Hide Kimochi" stays up for a surface showing only the card: the surface is shown only with it', () => {
+  const { o } = shellFixture()
+  o._hideButton = { visible: false }
+  o._words = []
+  o._syncHideButton()
+  assert.equal(o._hideButton.visible, false)
+  o._surface = { content: true }
+  o._syncHideButton()
+  assert.equal(o._hideButton.visible, true, 'no words, but the card')
+  o._finishSurface()
+  assert.equal(o._hideButton.visible, false)
+  o._words = [{}]
+  o._syncHideButton()
+  assert.equal(o._hideButton.visible, true)
+  // Every place that set it from the words alone goes through the one rule.
+  assert.doesNotMatch(source, /_hideButton\.visible = (this\._)?words\.length > 0;/)
+})
+
+test("a press anywhere outside the surface's own pop-up closes it in one click; on it, or with Shift, it stays", () => {
+  const { o } = shellFixture()
+  const signals = []
+  o._bus = { emit_signal: (name) => signals.push(name) }
+  o._surface = { owner: ':1.2' }
+  o._buttonTimer = 1 // no GLib timers here: presses are fed to `_outsidePress` directly
+  const inv = {
+    get_sender: () => ':1.2',
+    return_value() {},
+    return_dbus_error(_n, message) {
+      throw new Error(message)
+    }
+  }
+  o.SurfaceAsync([JSON.stringify({ operation: 'popup', rects: [{ x: 100, y: 100, width: 300, height: 200 }] })], inv)
+  o._outsidePress(150, 150, 0)
+  assert.deepEqual(signals, [], 'a press on the pop-up keeps it')
+  o._outsidePress(600, 600, 2)
+  assert.deepEqual(signals, [], 'a press with Shift is a lookup, not a click away')
+  o._outsidePress(600, 600, 0)
+  assert.deepEqual(signals, ['Dismiss'])
+  assert.equal(o._surfacePopup, null)
+  o._outsidePress(600, 600, 0)
+  assert.deepEqual(signals, ['Dismiss'], 'once')
+  assert.throws(
+    () =>
+      o.SurfaceAsync([JSON.stringify({ operation: 'popup', rects: [] })], {
+        ...inv,
+        get_sender: () => ':1.9'
+      }),
+    /Another client/
+  )
+})
+
+test("a window linked by its own id keeps Kimochi's pid, so Kimochi in front keeps the text up", async () => {
+  const source = await readFile(new URL('../src-tauri/gnome-extension/implementation.js', import.meta.url), 'utf8')
+  assert.match(source, /this\._bindTracked\(win, sender, data\.sourceId, false, 'native', callerPid\(sender\)\)/)
+  assert.doesNotMatch(source, /'native', win\.get_pid\(\)/)
+})
+
+test('with OCR not running, the Text Hooker card keeps its surface on the window the Shell tracks', async () => {
+  const savedWindow = globalThis.window,
+    savedInterval = globalThis.setInterval
+  const calls = []
+  const bounds = { x: 50, y: 60, width: 500, height: 400 }
+  // OCR other text and Auto align off: nothing is read, and the last reading was cleared.
+  const state = { geometry: false, info: null, annotations: [], appliedScanId: null, scanning: false }
+  const status = {
+    available: true,
+    sharedOverlay: true,
+    monitors: [{ x: 0, y: 0, width: 1000, height: 800 }],
+    tracked: { sourceId: 'x11:window:7', bounds, visible: true }
+  }
+  globalThis.window = {
+    __KIMOCHI_PLATFORM__: { os: 'linux' },
+    __TAURI__: {
+      core: {
+        invoke: async (_cmd, { operation, payload }) => {
+          calls.push({ operation, payload })
+          if (operation === 'status') return status
+          if (operation === 'surface') return { rect: bounds, visible: true }
+          return {}
+        }
+      }
+    }
+  }
+  globalThis.setInterval = () => 0
+  try {
+    let own = 'x11:window:7'
+    const bridge = await installGnomeOverlay(
+      {},
+      state,
+      () => true,
+      () => {},
+      { renderer: { clear() {}, render() {} }, setting: () => undefined, ownContent: () => own }
+    )
+    await bridge.update()
+    assert.equal(bridge.shared, true)
+    const present = calls.findLast((c) => c.operation === 'present').payload
+    assert.equal(present.sourceId, 'x11:window:7')
+    assert.deepEqual(present.referenceBounds, bounds)
+    assert.equal(present.words.length, 0)
+    assert.equal(calls.findLast((c) => c.operation === 'surface').payload.content, true)
+    assert.deepEqual(state.origin, bounds, 'the card is placed in the surface')
+    own = 'x11:window:8'
+    await bridge.update()
+    assert.equal(bridge.shared, false, 'not over a window the Shell is not tracking')
+  } finally {
+    globalThis.window = savedWindow
+    globalThis.setInterval = savedInterval
+  }
+})
+
+test("on GNOME a redraw shows a change to the card at once, not with the game's next line", async () => {
+  const overlay = await readFile(new URL('../ui/overlay.js', import.meta.url), 'utf8')
+  const draw = overlay.slice(
+    overlay.indexOf('\nfunction draw() {'),
+    overlay.indexOf('\n}\n', overlay.indexOf('\nfunction draw() {'))
+  )
+  const gnome = draw.slice(
+    draw.indexOf('if (waylandDisabled) {'),
+    draw.indexOf('return', draw.indexOf('if (waylandDisabled) {'))
+  )
+  assert.match(gnome, /syncHookCard\(\)/)
+})
