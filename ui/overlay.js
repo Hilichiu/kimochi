@@ -428,6 +428,10 @@ const bracketed = (first, last) => /[「『（【〈《“‘]/u.test(first ?? '
 const hook = {
   /** The newest hooked line. */
   line: null,
+  /** The line the hook sent before this page loaded, and its game's window (`replayHookLine`). */
+  replay: null,
+  /** The layer overlay is being shown for the card (`syncHookCard`). */
+  mapping: false,
   /** The session's game and window (`texthook-status`), while hooked. */
   exe: null,
   sourceId: null,
@@ -2083,7 +2087,18 @@ function hookCardView() {
   const hidden = hookCardHidden(bounds)
   if (hidden !== hook.hidden) {
     hook.hidden = hidden
-    if (hookMode()) log({ check: 'hook-card-shown', shown: !hidden, why: hidden ?? undefined })
+    if (hookMode())
+      log({
+        check: 'hook-card-shown',
+        shown: !hidden,
+        why: hidden ?? undefined,
+        // What the overlay had to place it by, when it had nothing.
+        ...(hidden === 'no-display' && {
+          viewport: [innerWidth, innerHeight],
+          layer: waylandLayer,
+          detached: Boolean(state.detached)
+        })
+      })
   }
   if (hidden) return null
   const game = hookGame()
@@ -2566,11 +2581,30 @@ function hookCardUnits() {
 }
 
 /** Shows the card as it should be now, and publishes it as somewhere the pointer may go. */
+// The layer overlay's surface takes its output's size once it is configured: the card can be placed
+// by it then (`syncHookCard`).
+addEventListener('resize', () => {
+  if (waylandLayer && !state.origin) syncHookCard()
+})
+
 function syncHookCard() {
   if (!hook.card) return
+  // The layer overlay covers the source's output, so its own size is its origin: the card waits on
+  // one (`no-display`), and with Auto OCR off no scan sets it.
+  if (waylandLayer && !state.origin && !state.detached && innerWidth > 1 && innerHeight > 1)
+    state.origin = { x: 0, y: 0, width: innerWidth, height: innerHeight }
   // Gaming Mode: nothing can point at the card's bar, buttons or menu; the game menu has them.
   hook.card.bare(window.__KIMOCHI_PLATFORM__?.os === 'linux' && nativeGamescope)
   const view = hookCardView()
+  // A layer overlay nothing has shown yet (no scan with Auto OCR off) has no size: shown, without
+  // focus, it takes its output's, and the card is placed then (the resize above).
+  if (hook.hidden === 'no-display' && waylandLayer && !state.origin && state.flags.overlayVisible && !hook.mapping) {
+    hook.mapping = true
+    void native
+      .panel('overlay', 'show_inactive')
+      .catch((error) => log({ check: 'hook-card-map-failed', error: String(error?.message ?? error) }))
+      .finally(() => (hook.mapping = false))
+  }
   const glide = hook.glide
   hook.glide = false
   hook.card.show(view && { ...view, glide })
@@ -2624,6 +2658,7 @@ function onHookCardTextSize(step, box) {
 
 /** A new hooked line: shown at once, aligned with what OCR last read if the line is there. */
 function onHookLine(payload) {
+  hook.replay = null
   if (!gameHookMode() || typeof payload?.text !== 'string') return
   showReliableLine(payload)
 }
@@ -2657,7 +2692,20 @@ function syncReliableChannel() {
   }
   void followSource(followedSource())
   syncAutoScanner()
+  replayHookLine()
   syncHookCard()
+}
+
+/**
+ * The line the hook last sent before this page loaded (`texthook_status`'s `line`), shown once
+ * the page follows that game: a reload (another dictionary engine) keeps the card up rather than
+ * leaving it empty until the game's next line.
+ */
+function replayHookLine() {
+  const replay = hook.replay
+  if (!replay || reliableChannel !== `hook:${replay.sourceId}`) return
+  hook.replay = null
+  if (!hook.line) showReliableLine(replay.line)
 }
 
 function showReliableLine(payload) {
@@ -6547,7 +6595,13 @@ startupListeners.push(
   native.listen('browser-scan', ({ payload }) => void onBrowserScan(payload)),
   native.listen('texthook-status', ({ payload }) => onHookStatus(payload))
 )
-void native.optional('texthook_status').then((status) => status && onHookStatus(status))
+void native.optional('texthook_status').then((status) => {
+  if (!status) return
+  if (typeof status.line?.text === 'string' && status.sourceId)
+    hook.replay = { sourceId: status.sourceId, line: status.line }
+  onHookStatus(status)
+  replayHookLine()
+})
 
 // The raw name, ours included: "Kimochi is frontmost" and "no signal yet" are
 // different states, and only the tracker may collapse them.
