@@ -151,7 +151,7 @@ import { SENTENCE_AUDIO_HANDLERS, demoLineAdded } from './preview-sentence-audio
 import { SCREENSHOT_HANDLERS, SCREENSHOTS_ON, shotOf } from './preview-screenshots'
 import { ANKI_CARDS_HANDLERS, addDemoCard } from './preview-anki-cards'
 import { DEMO_CONTENT } from './demo-content'
-import { HOOK_DEFAULTS, gameKey, hookSettings, type HookGames } from '../../ui/hook-games'
+import { HOOK_DEFAULTS, customProcessRecord, gameKey, hookSettings, type HookGames } from '../../ui/hook-games'
 import { studioJson } from './studio/bridge'
 import type { ExtensionHost } from '../bridge/dictionaryEngine'
 
@@ -262,14 +262,46 @@ const EGG_SOURCE: DemoSource = {
   on_screen: true,
   bounds: { x: 300, y: 200, width: 640, height: 400 }
 }
-const ALL_SOURCES: DemoSource[] = EMBED ? [...SOURCES, EGG_SOURCE] : SOURCES
+/**
+ * `?gamescope=1`: a game upscaled by gamescope (#459), whose window belongs to gamescope and not to
+ * the game: it cannot be hooked itself, until gamescope has a Custom hook process (Hook on its Text
+ * menu, or Settings → Text Hooker → gamescope, which is listed for it).
+ */
+const GAMESCOPE_SOURCE: DemoSource = {
+  id: 'window:109',
+  kind: 'window',
+  name: 'gamescope',
+  app: 'gamescope',
+  hue: 210,
+  on_screen: true,
+  bounds: { x: 160, y: 90, width: 1280, height: 720 }
+}
+/** The program behind a window: gamescope's, or the game's own. */
+const windowExeOf = (source: DemoSource): string =>
+  source.id === GAMESCOPE_SOURCE.id ? '/usr/bin/gamescope' : hookExeOf(source)
+/** The games running, for Custom hook process's picker (`texthook_processes`). */
+const MOCK_PROCESSES = [
+  { pid: 4120, name: 'Game.exe', exe: 'C:/Games/Moonlit Harbor/Game.exe', bits: 32, wine: false },
+  { pid: 5230, name: 'lanterns.exe', exe: 'C:/Games/Paper Lanterns/lanterns.exe', bits: 32, wine: false },
+  {
+    pid: 6011,
+    name: 'NightHarbor.exe',
+    exe: '/home/reader/.local/share/Steam/steamapps/common/Night Harbor/NightHarbor.exe',
+    bits: 64,
+    wine: true
+  },
+  { pid: 7302, name: 'ShaderGlass.exe', exe: 'C:/Tools/ShaderGlass/ShaderGlass.exe', bits: 64, wine: false }
+]
+const BASE_SOURCES: DemoSource[] = params.get('gamescope') ? [...SOURCES, GAMESCOPE_SOURCE] : SOURCES
+const ALL_SOURCES: DemoSource[] = EMBED ? [...BASE_SOURCES, EGG_SOURCE] : BASE_SOURCES
 let openWindows: string[] | null = null
 function catalog(): DemoSource[] {
-  if (!EMBED) return SOURCES
+  if (!EMBED) return BASE_SOURCES
   return ALL_SOURCES.filter((s) => s.kind === 'display' || (openWindows ?? ['window:101']).includes(s.id))
 }
 
-const CURRENT_SOURCE = SOURCES.find((s) => s.id === params.get('source')) ?? SOURCES.find((s) => s.id === 'window:101')!
+const CURRENT_SOURCE =
+  BASE_SOURCES.find((s) => s.id === params.get('source')) ?? SOURCES.find((s) => s.id === 'window:101')!
 
 /** `?capture=<source id>`: a fake last capture of that source; otherwise none yet. */
 function demoCapture(): unknown {
@@ -475,6 +507,10 @@ const settings: Record<string, unknown> = {
   texthookerSourceSessions: { [DEMO_CONTENT.app.toLowerCase()]: SESSION_IDS.steinsGate },
   // Settings → Text Hooker: the hooked game, with a few settings of its own, and one hooked before.
   textHookerGames: {
+    // gamescope (`?gamescope=1`), for its Custom hook process in Settings → Text Hooker.
+    ...(params.get('gamescope')
+      ? { '/usr/bin/gamescope': { exe: '/usr/bin/gamescope', addedAt: Date.now() - 86_400_000 } }
+      : {}),
     'c:/games/moonlit harbor/game.exe': {
       exe: PRESET_EXE,
       sessionId: SESSION_IDS.steinsGate,
@@ -1336,6 +1372,20 @@ const HANDLERS: Record<string, Handler> = {
     Object.fromEntries(
       ((a?.sourceIds as string[] | undefined) ?? []).map((id) => {
         const source = ALL_SOURCES.find((s) => s.id === id)
+        // The window's program's Custom hook process (text_hook/through.rs), when it has one on.
+        const app = source && source.kind === 'window' ? windowExeOf(source) : null
+        const custom = app ? customProcessRecord((settings.textHookerGames as HookGames | undefined) ?? {}, app) : null
+        const process = custom?.[1].hookProcess?.trim()
+        if (app && process) {
+          const exe =
+            MOCK_PROCESSES.find((p) => p.name.toLowerCase() === process.toLowerCase())?.exe ?? `C:/Games/${process}`
+          return [id, { hookable: true, bits: 64, exe, via: { app: app.split('/').pop(), auto: false } }]
+        }
+        if (id === GAMESCOPE_SOURCE.id)
+          return [
+            id,
+            { hookable: false, reason: 'Text hooking works with Windows games in Wine or Proton; this is a Linux app.' }
+          ]
         return [
           id,
           !source || source.kind === 'display' || id === UNHOOKABLE
@@ -1344,6 +1394,12 @@ const HANDLERS: Record<string, Handler> = {
         ]
       })
     ),
+  // Custom hook process: the games running, and the chosen window's program.
+  texthook_processes: (a) => {
+    const source = ALL_SOURCES.find((s) => s.id === a?.sourceId)
+    const windowExe = source ? windowExeOf(source) : null
+    return { window: windowExe?.split('/').pop() ?? null, windowExe, processes: MOCK_PROCESSES }
+  },
   texthook_status: () => HOOK_STATUS,
   texthook_custom_scripts: () => CUSTOM_SCRIPTS,
   texthook_game: () => ({ thread: 'HS-4@1A2B3:Game.exe' }),

@@ -50,6 +50,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  RotateCcw,
   ScanText,
   ScreenShare,
   ScrollText,
@@ -76,17 +77,13 @@ import {
   Popover,
   PopoverContent,
   PopoverTrigger,
-  SelectContent,
-  SelectItem,
-  SelectRoot,
-  SelectTrigger,
-  SelectValue,
   Spinner,
   Switch,
   Tooltip
 } from '@kit'
 import { SourceGrid, SystemPickerButton, type CatalogSource } from './SourceGrid'
 import { HookControls } from './HookControls'
+import { HookProcessDialog } from './HookProcessDialog'
 import {
   texthookStart,
   texthookStatus,
@@ -96,6 +93,9 @@ import {
   type HookTarget
 } from '../bridge/textHook'
 import {
+  customProcess,
+  customProcessRecord,
+  exeTitle,
   gameKey,
   hookSettings,
   openTextHookerSettings,
@@ -103,7 +103,8 @@ import {
   updateHookGame,
   useHookDefaults,
   useHookGames,
-  windowGameTitle
+  windowGameTitle,
+  withHookProcess
 } from './hookGames'
 import { invoke } from '@tauri-apps/api/core'
 import { bestWatcher, resolveWatcher, type WatcherChoice } from '../../ui/watcher'
@@ -245,11 +246,25 @@ function TextModeTile({ mode, agent = false }: { mode: TextMode; agent?: boolean
   )
 }
 
-function TextModeLabel({ mode, agent = false }: { mode: TextMode; agent?: boolean }): ReactNode {
+function TextModeLabel({
+  mode,
+  agent = false,
+  detail
+}: {
+  mode: TextMode
+  agent?: boolean
+  /** After the name, quieter (the closed menu's Hook: the process hooked, when not the window's). */
+  detail?: { text: string; title: string } | null
+}): ReactNode {
   return (
     <span className="sb-engine-option">
       <TextModeTile mode={mode} agent={agent} />
       <span className="sb-engine-option-name">{TEXT_MODE_INFO[mode].name}</span>
+      {detail && (
+        <span className="src-text-detail" title={detail.title}>
+          {detail.text}
+        </span>
+      )}
     </span>
   )
 }
@@ -643,7 +658,9 @@ function useHookTarget(
   sourceId: string | null,
   sourceName: string | null,
   agentScriptsOn: boolean,
-  languageCode: string
+  languageCode: string,
+  /** Changes when an app's custom hook process does: asked again then. */
+  links: string
 ): HookTarget | null {
   const [found, setFound] = useState<{ id: string; target: HookTarget } | null>(null)
   useEffect(() => {
@@ -671,7 +688,7 @@ function useHookTarget(
       live = false
       clearTimeout(timer)
     }
-  }, [sourceId, sourceName, agentScriptsOn, languageCode])
+  }, [sourceId, sourceName, agentScriptsOn, languageCode, links])
   return found && found.id === sourceId ? found.target : null
 }
 
@@ -1159,13 +1176,25 @@ export function SourcePanel({
   }
   const [agentScriptsOn] = useSetting<boolean>('textHookerAgentScripts', true)
   const [customScriptsOn] = useSetting<boolean>('textHookerCustomScripts', false)
-  // The chosen window's game, when it can be hooked: Hook is offered for it.
+  // The chosen window's game, when it can be hooked: Hook is offered for it. An app's custom hook
+  // process changes which game that is, so those are asked about too.
+  const hookGames = useHookGames()
+  const hookLinks = Object.entries(hookGames)
+    .filter(([, game]) => customProcess(game))
+    .map(([key, game]) => `${key}>${customProcess(game)}`)
+    .join('|')
   const hookTarget = useHookTarget(
     hookAvailable && source?.type === 'window' ? source.sourceId : null,
     source?.type === 'window' ? (source.name ?? null) : null,
     agentScriptsOn !== false || customScriptsOn === true,
-    language.code
+    language.code,
+    hookLinks
   )
+  // Custom hook process: the game a window shows when it is not the window's own (gamescope,
+  // ShaderGlass), chosen from those running, kept on the window's program's record.
+  // `'why'`: opened by Hook on a window that cannot be hooked, so the picker says why first.
+  const [pickingProcess, setPickingProcess] = useState<false | 'why' | 'list'>(false)
+  const [textMenuOpen, setTextMenuOpen] = useState(false)
   // A Text Hooker source restored at launch (or changed from elsewhere) is hooked again: a window
   // shared through the portal once it is linked to its game's window (`useHookTarget`).
   const hookSourceId = input === 'hook' && source?.type === 'window' ? source.sourceId : null
@@ -1191,7 +1220,6 @@ export function SourcePanel({
   // time, as the native session is). Each window is tried once, so a game that cannot be hooked
   // is not tried over and over. Paused once the reader clears the source (`autoHookPaused`).
   const [hookDefaults] = useHookDefaults()
-  const hookGames = useHookGames()
   const autoGames = Object.entries(hookGames)
     .filter(([, game]) => hookSettings(hookDefaults, game).autoHook && game.textHook !== false)
     .map(([key]) => key)
@@ -1267,6 +1295,12 @@ export function SourcePanel({
         return texthookStart(sourceId, hookObserver, engine)
       })
       .catch(() => {})
+  }
+  /** Hooks the game behind `sourceId` afresh: its custom hook process changed. */
+  const rehook = (sourceId: string): void => {
+    autoHookPaused = false
+    startedHook.current = sourceId
+    void texthookStart(sourceId, hookObserver).catch(() => {})
   }
   /**
    * Chooses a window or screen, read as it was last time: the Text choice kept for it, else Hook
@@ -1441,31 +1475,119 @@ export function SourcePanel({
         : !hookTarget.hookable
           ? (hookTarget.reason ?? 'This window can’t be hooked')
           : null
+  // A window that cannot be hooked itself may show a game running in a process of its own
+  // (gamescope, ShaderGlass): Hook then asks which (Custom hook process).
+  const pickProcess = hookAvailable && source?.type === 'window' && hookTarget !== null && !hookTarget.hookable
+  const customRecord =
+    hookTarget?.via && !hookTarget.via.auto ? customProcessRecord(hookGames, hookTarget.via.app) : null
+  const hookDetail =
+    mode === 'hook' && hookTarget?.via && hookTarget.exe
+      ? { text: exeTitle(hookTarget.exe), title: `${hookTarget.exe}, in ${hookTarget.via.app}’s window` }
+      : null
+  /** The process chosen in the picker becomes the window's program's custom hook process, hooked. */
+  const chooseProcess = async (
+    process: { name: string },
+    app: { name: string | null; exe: string | null }
+  ): Promise<void> => {
+    if (!source) return
+    const appExe = app.exe ?? app.name
+    if (!appExe) throw new Error('Kimochi could not find this window’s program.')
+    await updateHookGame(appExe, (game) => withHookProcess(game, appExe, process.name, Date.now()))
+    if (text.key) await updateSourceProfile(text.key, { text: 'hook' }).catch(() => {})
+    choose('hook')
+    rehook(source.sourceId)
+  }
+  /** Back to the window's own process; a window that cannot be hooked itself is read with OCR. */
+  const resetProcess = async (): Promise<void> => {
+    if (!source || !customRecord) return
+    const [key, game] = customRecord
+    await updateHookGame(game.exe ?? key, (g) => ({ ...g, customHookProcess: false })).catch(() => {})
+    const own = await texthookTargets([source.sourceId])
+      .then((targets) => targets[source.sourceId])
+      .catch(() => undefined)
+    if (own?.hookable) rehook(source.sourceId)
+    else void chooseText('ocr')
+  }
   const textSection =
     mode && source && !mini ? (
       <div className="src-text">
-        <SelectRoot value={mode} onValueChange={(value) => void chooseText(value as TextMode)}>
-          <SelectTrigger aria-label="Text" className="sb-select sb-engine-select src-text-select">
-            <SelectValue>
-              <TextModeLabel mode={mode} agent={agentOnly} />
-            </SelectValue>
-          </SelectTrigger>
-          <SelectContent className="sb-engine-menu">
+        <Menu open={textMenuOpen} onOpenChange={setTextMenuOpen}>
+          <MenuTrigger asChild>
+            <button
+              type="button"
+              aria-label="Text"
+              className="k-select-trigger sb-select sb-engine-select src-text-select"
+            >
+              <TextModeLabel mode={mode} agent={agentOnly} detail={hookDetail} />
+              <ChevronsUpDown className="k-select-trigger-icon" />
+            </button>
+          </MenuTrigger>
+          <MenuContent align="start" className="sb-engine-menu src-text-menu">
             {TEXT_MODE_LIST.map((option) => {
-              const disabled = option === 'hook' && hookReason !== null && mode !== 'hook'
+              const label = <TextModeLabel mode={option} agent={option === 'hook' && agentOnly} />
+              if (option === 'hook' && mode === 'hook')
+                // Hooking: which process, and the game's hook settings.
+                return (
+                  <MenuSub key={option}>
+                    <MenuPrimitive.SubTrigger
+                      className="k-menu-item k-menu-item-described k-menu-sub-trigger"
+                      data-checked=""
+                    >
+                      <span className="k-menu-item-label">
+                        {label}
+                        <span className="k-menu-item-description">{TEXT_MODE_INFO[option].tagline}</span>
+                      </span>
+                      <span className="k-menu-item-check">
+                        <Check />
+                      </span>
+                      <ChevronRight className="k-menu-sub-chevron" />
+                    </MenuPrimitive.SubTrigger>
+                    <MenuSubContent>
+                      {source.type === 'window' && (
+                        <MenuItem icon={<AppWindow />} onSelect={() => setPickingProcess('list')}>
+                          Choose process…
+                        </MenuItem>
+                      )}
+                      {customRecord && (
+                        <MenuItem icon={<RotateCcw />} onSelect={() => void resetProcess()}>
+                          Reset process
+                        </MenuItem>
+                      )}
+                      {source.type === 'window' && <MenuSeparator />}
+                      <MenuItem icon={<Settings />} onSelect={() => void openTextHookerSettings(hookExe)}>
+                        Hook settings
+                      </MenuItem>
+                    </MenuSubContent>
+                  </MenuSub>
+                )
+              const picks = option === 'hook' && pickProcess
+              const disabled = option === 'hook' && hookReason !== null && !picks
               return (
-                <SelectItem
+                <MenuPrimitive.Item
                   key={option}
-                  value={option}
+                  className="k-menu-item k-menu-item-described"
                   disabled={disabled}
-                  description={disabled ? (hookReason ?? undefined) : TEXT_MODE_INFO[option].tagline}
+                  onSelect={() => {
+                    if (picks) setPickingProcess('why')
+                    else if (option !== mode) void chooseText(option)
+                  }}
                 >
-                  <TextModeLabel mode={option} agent={option === 'hook' && agentOnly} />
-                </SelectItem>
+                  <span className="k-menu-item-label">
+                    {label}
+                    <span className="k-menu-item-description">
+                      {option === 'hook' && hookReason !== null ? hookReason : TEXT_MODE_INFO[option].tagline}
+                    </span>
+                  </span>
+                  {option === mode && (
+                    <span className="k-menu-item-check">
+                      <Check />
+                    </span>
+                  )}
+                </MenuPrimitive.Item>
               )
             })}
-          </SelectContent>
-        </SelectRoot>
+          </MenuContent>
+        </Menu>
         {mode === 'hook' && (
           <HookControls
             // Until the session is on this game (it was just turned on), it is starting.
@@ -1477,6 +1599,14 @@ export function SourcePanel({
           />
         )}
         {(mode === 'clipboard' || mode === 'websocket') && <ExternalLineBox source={mode} />}
+        <HookProcessDialog
+          open={pickingProcess !== false}
+          onOpenChange={(open) => setPickingProcess(open ? 'list' : false)}
+          sourceId={source.sourceId}
+          appLabel={source.appName || source.name || null}
+          reason={pickingProcess === 'why' ? hookReason : null}
+          onChoose={chooseProcess}
+        />
       </div>
     ) : null
 

@@ -2204,3 +2204,17 @@ html[data-mini] .main-help {
 .src-pop-foot-btn {
   width: 100%;
 }
+
+/* The Text menu (a menu, for Hook's own submenu while hooking): as wide as its button, as the
+   selects beside it are. After Hook in the button, the process hooked when it is not the window's
+   own (gamescope, ShaderGlass), quieter and cut short. */
+.src-text-menu {
+  min-width: var(--radix-dropdown-menu-trigger-width);
+}
+.src-text-detail {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--k-text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

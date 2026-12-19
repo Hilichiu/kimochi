@@ -3,6 +3,10 @@ import assert from 'node:assert/strict'
 import { load } from './load.mjs'
 const {
   exeFolder,
+  customProcess,
+  customProcessRecord,
+  programName,
+  withHookProcess,
   hookCardShow,
   hookGameName,
   hookSettings,
@@ -105,4 +109,38 @@ test('the Line delay is 100 ms unless the reader chose one, for every game or fo
   // A game's own value is kept, whatever the default.
   assert.equal(hookSettings(null, { flushMs: 800 }).flushMs, 800)
   assert.equal(hookSettings({ flushMs: 50 }, { flushMs: 300 }).flushMs, 300)
+})
+
+test('an app’s custom hook process is found by program name, and only while it is on', () => {
+  assert.equal(programName('C:\\Games\\VN\\Game.EXE'), 'game.exe')
+  assert.equal(programName('/usr/bin/gamescope'), 'gamescope')
+  const games = {
+    'c:\\tools\\shaderglass.exe': {
+      exe: 'C:\\Tools\\ShaderGlass.exe',
+      customHookProcess: true,
+      hookProcess: 'Game.exe'
+    },
+    '/usr/bin/gamescope': { exe: '/usr/bin/gamescope', customHookProcess: false, hookProcess: 'Other.exe' },
+    'c:\\games\\c\\plain.exe': { exe: 'C:\\Games\\C\\Plain.exe' }
+  }
+  assert.deepEqual(customProcessRecord(games, 'shaderglass.exe')?.[0], 'c:\\tools\\shaderglass.exe')
+  assert.equal(customProcessRecord(games, 'gamescope'), null, 'turned off')
+  assert.equal(customProcessRecord(games, 'Plain.exe'), null)
+  assert.equal(customProcess(games['/usr/bin/gamescope']), null)
+  assert.equal(customProcess({ customHookProcess: true, hookProcess: '  ' }), null)
+})
+
+test('choosing an app’s custom hook process adds the app if new and keeps the file name alone', () => {
+  assert.deepEqual(withHookProcess({}, '/usr/bin/gamescope', '/home/me/Games/Night Harbor/NightHarbor.exe', 42), {
+    exe: '/usr/bin/gamescope',
+    addedAt: 42,
+    customHookProcess: true,
+    hookProcess: 'NightHarbor.exe'
+  })
+  const known = { exe: 'C:\\T\\ShaderGlass.exe', addedAt: 1, flushMs: 300 }
+  assert.deepEqual(withHookProcess(known, 'C:\\T\\ShaderGlass.exe', ' Game.exe ', 42), {
+    ...known,
+    customHookProcess: true,
+    hookProcess: 'Game.exe'
+  })
 })

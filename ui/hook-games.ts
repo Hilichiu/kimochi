@@ -105,6 +105,15 @@ export interface HookGame extends Partial<Omit<HookSettings, 'textSize'>> {
   /** H-codes inserted each time the game is hooked. */
   hookCodes?: string[]
   /**
+   * Custom hook process: for an app whose window shows a game running in a process of its own
+   * (gamescope, ShaderGlass), choosing the app's window hooks `hookProcess` instead, while it runs
+   * (text_hook/through.rs). The program is matched by file name (`programName`), never by path.
+   * Turned off, the program is kept for turning it on again.
+   */
+  customHookProcess?: boolean
+  /** The program Custom hook process hooks (`Game.exe`). */
+  hookProcess?: string
+  /**
    * What hooks the game, when it has an Agent script (text_hook/agent): the script (`agent`, the
    * default) or LunaHook (`luna`). Chosen on its card.
    */
@@ -129,6 +138,35 @@ export interface HookGame extends Partial<Omit<HookSettings, 'textSize'>> {
 export type HookGames = Record<string, HookGame>
 
 export const gameKey = (exe: string): string => exe.toLowerCase()
+
+/** A program's file name, lowercased: how an app and the process hooked for it are matched. */
+export const programName = (path: string): string => (path.trim().split(/[\\/]/).pop() ?? '').toLowerCase()
+
+/** The program a game's record hooks in place of its own, while Custom hook process is on. */
+export const customProcess = (game: HookGame | null | undefined): string | null =>
+  game?.customHookProcess && game.hookProcess?.trim() ? game.hookProcess.trim() : null
+
+/** The record (key and game) of program `app` that has a custom hook process on, if any. */
+export function customProcessRecord(games: HookGames, app: string): [string, HookGame] | null {
+  const name = programName(app)
+  return (
+    Object.entries(games).find(([key, game]) => programName(game.exe ?? key) === name && customProcess(game)) ?? null
+  )
+}
+
+/**
+ * The app at `exe` with Custom hook process on, hooking `process` (a name or a path: its file name
+ * is kept). An app not known yet is added, named after its exe as a game first hooked is.
+ */
+export function withHookProcess(game: HookGame, exe: string, process: string, now: number): HookGame {
+  return {
+    ...game,
+    exe: game.exe ?? exe,
+    addedAt: game.addedAt ?? now,
+    customHookProcess: true,
+    hookProcess: process.trim().split(/[\\/]/).pop() ?? process
+  }
+}
 
 /** Whether Text hooking is on for a game: the reader's switch, else on for a game hooked before. */
 export const textHookOn = (game: HookGame | null | undefined): boolean => game?.textHook ?? Boolean(game?.hookedAt)

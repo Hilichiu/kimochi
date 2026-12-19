@@ -7,8 +7,9 @@
  * text. A game's page has its icon and name (its Log session's name: renaming one renames the
  * other) and Delete at the top, the same settings with the ones it changed marked and a reset
  * beside each, and what only a game has: hook codes, find-and-replace rules, the thread remembered
- * for it and where the card was left. Deleting a game forgets all of that, and its session too
- * when asked.
+ * for it and where the card was left, and, for an app whose window shows a game running in a
+ * process of its own (gamescope, ShaderGlass), the Custom hook process hooked in its place.
+ * Deleting a game forgets all of that, and its session too when asked.
  *
  * Which is chosen is a setting (`textHookerSettingsGame`), so the sidebar's Manage can open the
  * hooked game's.
@@ -76,6 +77,7 @@ import {
   useHookDefaults,
   useHookGames,
   withSetting,
+  withHookProcess,
   withoutOverride,
   type HookCardShow,
   type HookGame,
@@ -84,6 +86,7 @@ import {
   type Repeats
 } from '../../main/hookGames'
 import { useCapabilities } from '../../bridge/capabilities'
+import { HookProcessDialog } from '../../main/HookProcessDialog'
 import { WithReaderSettings } from './ReaderSettingsProvider'
 import { HookCardPreview } from './HookCardPreview'
 import { HookCardLookRow } from './CardLook'
@@ -525,6 +528,77 @@ function Thread({ exe, hooked }: { exe: string; hooked: boolean }): ReactNode {
   )
 }
 
+/**
+ * Custom hook process (#459, text_hook/through.rs), at the foot of Hooking: for an app whose window
+ * shows a game running in a process of its own (gamescope upscaling it, ShaderGlass adding
+ * shaders), the program hooked in its place whenever its window is chosen. Typed, or chosen from
+ * those running or on disk; only the file name counts. Off keeps the program for later.
+ */
+function CustomHookProcess({ exe, name, game }: { exe: string; name: string; game: HookGame }): ReactNode {
+  const [picking, setPicking] = useState(false)
+  const [draft, setDraft] = useState<string | null>(null)
+  const on = game.customHookProcess === true
+  const commit = (): void => {
+    if (draft === null) return
+    const next = draft.trim()
+    setDraft(null)
+    if (next === (game.hookProcess ?? '')) return
+    void updateHookGame(exe, (g) => {
+      const changed: HookGame = { ...g, hookProcess: next.split(/[\\/]/).pop() ?? next }
+      if (!next) delete changed.hookProcess
+      return changed
+    })
+  }
+  return (
+    <>
+      <SettingsRow
+        label="Custom hook process"
+        controlId="th-custom-process"
+        description="Hook another program in this window."
+      >
+        <Switch
+          id="th-custom-process"
+          checked={on}
+          onCheckedChange={(next) => void updateHookGame(exe, (g) => ({ ...g, customHookProcess: next }))}
+        />
+      </SettingsRow>
+      {on && (
+        <SettingsSubgroup>
+          <SettingsRow label="Process" controlId="th-custom-process-name" description="The game’s program.">
+            <div className="th-process">
+              <Input
+                id="th-custom-process-name"
+                mono
+                placeholder="Game.exe"
+                value={draft ?? game.hookProcess ?? ''}
+                onChange={(event) => setDraft(event.target.value)}
+                onBlur={commit}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') event.currentTarget.blur()
+                  if (event.key === 'Escape') {
+                    setDraft(null)
+                    event.currentTarget.blur()
+                  }
+                }}
+              />
+              <Button size="sm" onClick={() => setPicking(true)}>
+                Choose…
+              </Button>
+            </div>
+          </SettingsRow>
+        </SettingsSubgroup>
+      )}
+      <HookProcessDialog
+        open={picking}
+        onOpenChange={setPicking}
+        app={exe.split(/[\\/]/).pop() ?? exe}
+        appLabel={name}
+        onChoose={(process) => updateHookGame(exe, (g) => withHookProcess(g, exe, process.name, Date.now()))}
+      />
+    </>
+  )
+}
+
 /** A session in brief: its reading time and lines (as Log & Sessions counts them), and its age. */
 function SessionStats({
   manifest,
@@ -674,6 +748,7 @@ function GamePage({ gameId, game, onDeleted }: { gameId: string; game: HookGame;
             <>
               <Thread exe={exe} hooked={hooked} />
               <HookCodes exe={exe} game={game} hooked={hooked} />
+              <CustomHookProcess exe={exe} name={name} game={game} />
             </>
           ),
           text: <Replacements exe={exe} game={game} />,
