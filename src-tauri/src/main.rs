@@ -1149,12 +1149,27 @@ fn overlay_text_boxes(window: tauri::WebviewWindow, rects: Vec<Rect>) {
     }
 }
 
-#[tauri::command]
-fn view_flags(state: State<Shared>, flags: HashMap<String, bool>) {
-    let mut v = state.view.lock().unwrap();
+/// The settings key that remembers Auto OCR between launches. Not synced and not swapped with
+/// the profile (`profile::MACHINE_KEYS`): like the chosen source, it is this computer's session.
+const AUTO_OCR_KEY: &str = "autoOcrEnabled";
+
+/// Auto OCR as the reader left it when Kimochi last ran; off on a first launch.
+fn restored_auto_ocr(settings: &Settings) -> bool {
+    settings.get_or(AUTO_OCR_KEY, false)
+}
+
+/// Apply the overlay's switches to the shared view. Returns Auto OCR's new state when it
+/// changed, for the caller to remember once the view is unlocked.
+fn apply_view_flags(v: &mut View, flags: HashMap<String, bool>) -> Option<bool> {
+    let mut auto_ocr_changed = None;
     for (name, value) in flags {
         match name.as_str() {
-            "autoOcrEnabled" => v.auto_ocr = value,
+            "autoOcrEnabled" => {
+                if v.auto_ocr != value {
+                    auto_ocr_changed = Some(value);
+                }
+                v.auto_ocr = value;
+            }
             "textOverlayVisible" => v.text_overlay_visible = value,
             "debugOverlayVisible" => v.debug_overlay_visible = value,
             "overlayVisible" => {
@@ -1167,7 +1182,18 @@ fn view_flags(state: State<Shared>, flags: HashMap<String, bool>) {
             _ => {}
         }
     }
-    drop(v);
+    auto_ocr_changed
+}
+
+#[tauri::command]
+fn view_flags(state: State<Shared>, flags: HashMap<String, bool>) {
+    let auto_ocr_changed = apply_view_flags(&mut state.view.lock().unwrap(), flags);
+    if let Some(enabled) = auto_ocr_changed {
+        // Not remembered is not fatal: Auto OCR is still on (or off) for this session.
+        if let Err(e) = state.settings.set(AUTO_OCR_KEY, Value::Bool(enabled)) {
+            eprintln!("kimochi: could not remember Auto OCR: {e}");
+        }
+    }
     browser_bridge::on_view_flags();
 }
 
@@ -4229,6 +4255,7 @@ fn main() {
                     status: "Choose a source; preview before sending to OCR.".into(),
                     overlay_visible: true,
                     text_overlay_visible: true,
+                    auto_ocr: restored_auto_ocr(&store),
                     frontmost_app: platform::frontmost_app(),
                     ..View::default()
                 }),
@@ -6076,6 +6103,33 @@ fn request_accessibility() -> Reply<bool> {
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
+
+    #[test]
+    fn auto_ocr_is_remembered_across_launches() {
+        let path = std::env::temp_dir().join(format!("kimochi-auto-ocr-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let flag = |on: bool| std::collections::HashMap::from([("autoOcrEnabled".to_string(), on)]);
+        // A first launch, or a settings file from before Auto OCR was remembered: off.
+        assert!(!crate::restored_auto_ocr(&crate::Settings::load(path.clone())));
+        for on in [true, false] {
+            let settings = crate::Settings::load(path.clone());
+            let mut view = crate::View { auto_ocr: crate::restored_auto_ocr(&settings), ..Default::default() };
+            let changed = crate::apply_view_flags(&mut view, flag(on));
+            assert_eq!(changed, Some(on));
+            assert_eq!(view.auto_ocr, on);
+            settings.set(crate::AUTO_OCR_KEY, Value::Bool(on)).unwrap();
+            // The next launch reads the file again.
+            assert_eq!(crate::restored_auto_ocr(&crate::Settings::load(path.clone())), on);
+        }
+        // Repeating the state it is already in changes nothing, so nothing is written.
+        let mut view = crate::View { auto_ocr: true, ..Default::default() };
+        assert_eq!(crate::apply_view_flags(&mut view, flag(true)), None);
+        let mut other = std::collections::HashMap::new();
+        other.insert("textOverlayVisible".to_string(), false);
+        assert_eq!(crate::apply_view_flags(&mut view, other), None);
+        assert!(view.auto_ocr);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn popup_host_follows_the_effective_engine_at_boot_and_on_switch() {
