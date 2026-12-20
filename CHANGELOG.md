@@ -8,6 +8,8 @@ Headings inside a version are optional: `### Added`, `### Changed`, `### Fixed`,
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-19
+
 ### Card Mining & Sentence Audio 🔊
 
 - 🔊 **Game-only sentence audio on Linux and Windows too.** With a game's window selected, your music, calls and other apps stay out of your cards' audio, as they already did on Mac—including Wine desktops running under Box64 or FEX on ARM Linux. It switches over as soon as the game makes a sound; if Kimochi can't tell which sound is the game's (or when capturing a whole screen), it keeps recording all system audio as before. Thanks to foob2483 for the idea!
