@@ -8,6 +8,8 @@ Headings inside a version are optional: `### Added`, `### Changed`, `### Fixed`,
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-19
+
 ### Fixed
 
 - Restored local dictionary audio playback in Yomitan and local and online word audio on new Anki cards. Thanks to Hilichiu for the report and fix!
