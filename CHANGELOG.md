@@ -9,6 +9,7 @@ Headings inside a version are optional: `### Added`, `### Changed`, `### Fixed`,
 ## [Unreleased]
 
 - 🎮 **Steam Deck Gaming Mode:** an external controller (Bluetooth or USB, for example with the Deck docked to a TV) can be bound to shortcuts and fires them. Before, only the Deck's own buttons were seen. Kimochi now reads whichever controller you press, and goes back to the Deck as soon as you use it.
+- 🎮 **Steam Deck Gaming Mode** no longer shows a touch reminder when you press controller buttons in Kimochi. With Text Hooker on, **Scan & read along** opens the current line. Press **B** to return to the game.
 - 🪟 **Hyprland:** on Omarchy's floating workspaces, a floating Kimochi window no longer gets a second title bar from the desktop above its own. Kimochi's title bar has a new button to tile the window or float it again.
 - 🐧 **Linux:** Hachidori's pronunciations play. Its default **Speech** source speaks through your system's speech-dispatcher (as Firefox and Chrome do on Linux) instead of failing with "undefined is not an object (evaluating 'speech.getVoices')"; where there is no system voice, as on the Steam Deck, it says so and Hachidori goes on to your next source. In the AppImage, Ogg recordings, such as those from the Local Audio Server add-on, play instead of failing with "MEDIA_ERR_SRC_NOT_SUPPORTED".
 - 🐧 **Linux:** pictures from dictionaries that store them as AVIF (such as 例解学習国語辞典) now show in Hachidori's pop-up and search page. Before, they stayed blank on systems whose WebView can't draw AVIF, including the AppImage.
