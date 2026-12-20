@@ -31,9 +31,17 @@ const UNAVAILABLE_CLIP = { min: 5.6, max: 5.75 }
 
 function unpackResponse(frame) {
   // Native sends JSON up to the first LF and raw bytes thereafter. Some IPC
-  // transports deliver byte arrays instead of ArrayBuffers.
-  if (frame instanceof ArrayBuffer || Array.isArray(frame)) {
-    const bytes = new Uint8Array(frame)
+  // transports deliver byte arrays instead of ArrayBuffers, and `invoke` from
+  // the parent overlay window returns an ArrayBuffer from that realm.
+  const isBuffer =
+    frame instanceof ArrayBuffer ||
+    Array.isArray(frame) ||
+    ArrayBuffer.isView(frame) ||
+    Object.prototype.toString.call(frame) === '[object ArrayBuffer]'
+  if (isBuffer) {
+    const bytes = ArrayBuffer.isView(frame)
+      ? new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength)
+      : new Uint8Array(frame)
     const end = bytes.indexOf(10)
     if (end < 0) throw new Error('Missing extension response metadata')
     const meta = JSON.parse(new TextDecoder().decode(bytes.subarray(0, end)))
