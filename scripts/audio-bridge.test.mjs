@@ -5,6 +5,7 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import vm from 'node:vm'
 
 globalThis.location = { href: 'tauri://localhost/spike/background.html', origin: 'tauri://localhost' }
 const pageCalls = []
@@ -26,6 +27,32 @@ const invoke = async (command, args) => {
 const logs = []
 const { installBackendFetch, installAudioValidity } = await import('../host/audio-bridge.js')
 installBackendFetch(invoke, (value) => logs.push(value))
+
+test('an ArrayBuffer frame from another realm (parent window) unpacks as a Response', async () => {
+  const header = JSON.stringify({ status: 200, statusText: 'OK', headers: [['content-type', 'application/json']] })
+  const payload = Buffer.concat([Buffer.from(`${header}\n`), Buffer.from('{"type":"audioSourceList"}')])
+  const otherRealmBuffer = vm.runInNewContext('Uint8Array.from(bytes).buffer', { bytes: payload })
+  assert.equal(otherRealmBuffer instanceof ArrayBuffer, false)
+
+  const prevInvoke = globalThis.__testInvoke
+  const { installBackendFetch: install } = await import(`../host/audio-bridge.js?cross-realm`)
+  const symbol = Symbol.for('kimochi.audioBridge.installed')
+  delete globalThis[symbol]
+  const origFetch = globalThis.fetch
+  install(
+    async () => otherRealmBuffer,
+    () => {}
+  )
+  try {
+    const response = await fetch('http://127.0.0.1:5050/?term=食べる&reading=たべる')
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('content-type'), 'application/json')
+    assert.deepEqual(await response.json(), { type: 'audioSourceList' })
+  } finally {
+    globalThis.fetch = origFetch
+    void prevInvoke
+  }
+})
 
 test('a cross-origin GET goes through native code and comes back as a Response', async () => {
   const response = await fetch('http://127.0.0.1:5050/?term=食べる&reading=たべる')
