@@ -9,7 +9,9 @@ import {
   installApiLookup,
   lookupKeyProperty,
   lookupTerm,
-  popupAnkiConfig
+  pauseApiLookup,
+  popupAnkiConfig,
+  popupAudio
 } from './api-lookup.js'
 import { createAnki } from './game-dictionary-anki.js'
 import { audioUrl } from './game-dictionary.js'
@@ -53,7 +55,9 @@ import { japaneseFilterOf } from './japanese-text.js'
 import { isJapanese, languageOf } from './languages.js'
 import { hasLanguageScript } from './script-text.js'
 import { restoreLatinLookalikes, writtenOnlyInLatin } from './latin-lookalikes.js'
-import { JAPANESE_WORDS } from './word-nav.js'
+import { JAPANESE_WORDS, SCAN_LENGTH, dominantVertical, readingUnits, segmentText } from './word-nav.js'
+import { boxUnits } from './text-units.js'
+import { createNotebookTerms } from './notebook-terms.js'
 import { AutoScanner } from './autoscan.js'
 import { resolveWatcher, observerModeOf } from './watcher.js'
 import { SceneScanner } from './scene-scanner.js'
@@ -982,14 +986,23 @@ controller = createController({
     await onAction('triggerScan')
     return false
   },
-  popupControl: (control) => controlPopup(control),
+  popupControl: (control) =>
+    notebook.active && !notebook.active.nested ? notebook.control(control) : controlPopup(control),
+  notebook: {
+    apply: (units) => notebook.apply(units),
+    lookUp: (term) => notebook.lookUp(term),
+    leave: () => notebook.leave(),
+    card: (entryId) => notebook.card(entryId)
+  },
   // Settings → Overlay → Read along bar (ui/read-along-bar.js).
   barSettings: () => setting('readAlongBar'),
-  // Whose popup buttons the controller can focus and press: Yomitan's and Hachidori's.
-  popupFocusable: () =>
-    extensionHosted
-      ? Boolean(extensionHost()?.popupFocusable?.())
-      : (setting('yomitanSettings')?.popupType ?? 'builtin') !== 'custom-api',
+  // Whose popup buttons the controller can focus and press: the Notebook card's, Yomitan's and
+  // Hachidori's.
+  popupFocusable: () => {
+    if (notebook.active && !notebook.active.nested) return true
+    if (extensionHosted) return Boolean(extensionHost()?.popupFocusable?.())
+    return (setting('yomitanSettings')?.popupType ?? 'builtin') !== 'custom-api'
+  },
   redraw: () => draw(),
   // Wayland: a game can confine the pointer to its surface, and the compositor then stops it at the
   // edge of any other surface's input region. With only the ring taking the mouse, the pointer could
@@ -1154,6 +1167,139 @@ controller = createController({
 })
 /** The scan the controller last saw drawn, so it can follow a new one in word mode. */
 let controllerScanId = null
+
+/**
+ * The Notebook's names and terms in the text (ui/notebook-terms.js, #496): underlined, and each
+ * looked up whole, its own card in place of the dictionary's pop-up.
+ */
+const notebookMarks = document.querySelector('#notebook-marks')
+const notebook = createNotebookTerms({
+  layer: notebookMarks,
+  units: () => {
+    const units = [
+      ...boxUnits(wordsContainer).filter((unit) => !('leaving' in unit.element.dataset)),
+      ...hookCardUnits()
+    ]
+    return readingUnits(units, dominantVertical(units), languageWords())
+  },
+  stamp: () => {
+    const card = hook.card?.element
+    const shown = card && !card.hidden
+    const rect = shown ? card.querySelector('.hook-card-text')?.getBoundingClientRect() : null
+    return [
+      renderer.renderSignature,
+      renderer.placementSignature,
+      languageNow(),
+      shown ? card.textContent : null,
+      ...(rect ? [rect.x, rect.y, rect.width, rect.height].map(Math.round) : [])
+    ]
+  },
+  charRects: (element) =>
+    renderer.mode === 'words' && element !== hook.card?.element ? renderer.charRects(element) : null,
+  // A box under the Text Hooker's card.
+  covered: ({ element, segments }) => {
+    const card = hook.card?.element
+    if (!card || card.hidden || element === card) return false
+    const { left, top, right, bottom } = card.getBoundingClientRect()
+    return segments.some((r) => {
+      const x = r.left + r.width / 2
+      const y = r.top + r.height / 2
+      return x > left && x < right && y > top && y < bottom
+    })
+  },
+  words: languageWords,
+  origin: () => state.origin,
+  // Words inside the card go where the text's do: to the Yomitan API, which the card asks itself,
+  // or to the engine here, which answers for it (`notebook:dictionary`).
+  lookup: () => {
+    if ((setting('yomitanSettings')?.popupType ?? 'builtin') !== 'custom-api')
+      return state.yomitan.ready ? { engine: 'overlay' } : null
+    const reader = setting('superTexthooker') ?? {}
+    return {
+      engine: 'api',
+      baseUrl: setting('yomitanSettings')?.customApiUrl?.trim() || 'http://127.0.0.1:19633',
+      ...popupAudio(reader),
+      ankiConfig: popupAnkiConfig(reader),
+      preferredWidth: reader.popoverWidth || 480,
+      preferredHeight: reader.popoverHeight || 360
+    }
+  },
+  shown: (visible) => {
+    if (visible) {
+      lookupStartedAt = performance.now()
+      beatGamePause()
+    } else notebookGhost?.remove()
+    ownPopupVisible(visible)
+  },
+  quietEngine: () => {
+    pauseApiLookup()
+    if (popupShown() || remoteReadingPopup) dismissEnginePopup()
+  },
+  replaces: () => (setting('yomitanSettings')?.popupType ?? 'builtin') === 'custom-api',
+  invoke: (command, args) => window.__TAURI__.core.invoke(command, args),
+  emit: (event, payload) => window.__TAURI__.event.emit(event, payload),
+  listen: (event, handler) => native.listen(event, handler),
+  log: (record) => log(record)
+})
+
+/** The word of a Notebook card a lookup inside it reads, in this page (`lookUpFromCard`). */
+let notebookGhost = null
+/**
+ * A word in an open Notebook card, looked up in the engine this window hosts: the card's own window
+ * has none. The text goes on this page, unseen, just under the card (or over it, where there is
+ * more room), so the engine's pop-up opens beside the card and never under it.
+ */
+async function lookUpFromCard({ text, sentence, offset, anchor, card }) {
+  const origin = state.origin
+  if (!origin || !text || !notebook.nest()) return
+  const height = Math.max(12, anchor?.height || 16)
+  const below = card.y + card.height - origin.y
+  const above = card.y - origin.y
+  notebookGhost ??= document.createElement('span')
+  notebookGhost.className = 'notebook-ghost'
+  notebookGhost.textContent = text
+  Object.assign(notebookGhost.style, {
+    left: `${(anchor?.x ?? card.x) - origin.x}px`,
+    top: `${innerHeight - below >= above ? below - height : above}px`,
+    fontSize: `${height * 0.8}px`,
+    lineHeight: `${height}px`
+  })
+  document.body.append(notebookGhost)
+  const range = document.createRange()
+  range.selectNodeContents(notebookGhost)
+  const rect = notebookGhost.getBoundingClientRect()
+  const request = {
+    range,
+    text,
+    sentence: sentence ?? text,
+    offset: offset ?? 0,
+    rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height, vertical: false }
+  }
+  // GNOME: Yomitan's pop-up is another window there, which keeps clear of the card's itself.
+  if (gnomeOverlay?.shared && !extensionHosted) await window.__TAURI__.event.emit('gnome-popup-beside', { card })
+  const host = extensionHosted ? extensionHost() : await import('/spike/frontend-mode.js')
+  const result = (await host?.lookupText?.(request)) ?? null
+  if (result === null) await host?.lookupRange?.(range)
+  log({ check: 'notebook-card-lookup', shown: result?.shown ?? null })
+}
+
+/** The word a lookup from the start of `text` is of, as this window's engine splits it. */
+async function firstWordOf(text) {
+  const parse = extensionHosted
+    ? async (value) => ({ spans: (await extensionHost()?.segment?.(value)) ?? [] })
+    : extensionApi
+      ? (value) =>
+          extensionApi('parseText', {
+            text: value,
+            optionsContext: { current: true },
+            scanLength: SCAN_LENGTH,
+            useInternalParser: true,
+            useMecabParser: false
+          })
+      : null
+  const first = (await segmentText(text, parse, languageWords()))[0]
+  return first?.word ? first.text : null
+}
 // The separate Gamescope watchdog resumes Steam if this webview stops servicing
 // controller mode. No ordinary Linux desktop or other platform sends this lease.
 setInterval(() => {
@@ -1264,10 +1410,16 @@ function syncReadingHold(readWordRects = null) {
   log({ check: 'auto-scan-reading-hold', hold: next })
   beatGamePause()
 }
-/** The Yomitan API's pop-up for a word opened or closed (`installApiLookup`). */
-function apiPopupVisible(visible) {
+/** Kimochi's own pop-up for a word (the Yomitan API's, or a Notebook card) opened or closed. */
+function ownPopupVisible(visible) {
   apiReadingPopup = visible
   syncReadingHold()
+}
+/** The Yomitan API's pop-up for a word opened or closed (`installApiLookup`): it opens in the
+ * window a Notebook card may be in, taking its place. */
+function apiPopupVisible(visible) {
+  if (visible) notebook.replaced()
+  ownPopupVisible(visible)
 }
 /**
  * "Pause the game while reading" (Settings → Overlay): what the overlay is busy with, beaten to
@@ -1545,6 +1697,10 @@ let gnomeOverlay = null
 let gnomeControllerWords = false
 let lastVisibilityTrace = null
 function draw() {
+  drawText()
+  notebook.refresh()
+}
+function drawText() {
   publishTextBoxes()
   if (waylandDisabled) {
     // The card is this page's own on GNOME too: a change to it (its style, size, Show the card)
@@ -5528,7 +5684,13 @@ function hoverLeaveRects() {
 }
 
 function dismissPopup() {
+  notebook.dismiss()
   dismissApiLookup()
+  dismissEnginePopup()
+}
+
+/** Close the pop-up of the engine this window hosts, a Notebook card left open. */
+function dismissEnginePopup() {
   if (extensionHosted) {
     const host = extensionHost()
     if (host && (extensionPopupRect || host.isPopupVisible?.())) host.dismiss()
@@ -5962,6 +6124,8 @@ function popupShown() {
  * the text it matched. `{startContainer, startOffset, endContainer, endOffset}`, or null.
  */
 function matchedRange() {
+  // A Notebook term looked up whole (ui/notebook-terms.js).
+  if (notebook.range) return notebook.range
   if (extensionHosted) return extensionHost()?.matchedRange?.() ?? null
   const selection = window.getSelection()
   if (!selection?.rangeCount || selection.isCollapsed) return null
@@ -6446,7 +6610,9 @@ async function publishRegions(readWordRects = null) {
 let popupWasUp = false
 function syncPopupClose() {
   const up = popupShown() || remoteReadingPopup || Boolean(extensionPopupRect)
-  if (popupWasUp && !up) clearLookupMarks()
+  // Not under an open Notebook card, whose term is what is selected.
+  if (popupWasUp && !up && !notebook.active) clearLookupMarks()
+  notebook.tick(up)
   popupWasUp = up
   if (!gnomeOverlay?.shared || !state.origin) return
   const at = (r) => ({
@@ -6555,6 +6721,7 @@ function applyOverlayStyle() {
     opacity: style.opacity,
     theme: resolveOverlayCardAppearance(style, setting('appearance'), systemDark.matches)
   })
+  notebook.setColor(style.color)
 }
 applyOverlayStyle()
 systemDark.addEventListener('change', applyOverlayStyle)
@@ -7052,7 +7219,7 @@ let lastRealModifiers = null
 window.addEventListener(
   'pointermove',
   (event) => {
-    if (!isRealPointer(event)) return
+    if (!isRealPointer(event)) return void notebookTakesReplay(event)
     lastRealPointer = performance.now()
     // Where no native pointer feed runs (Niri), the only place 10ten learns it hovers by itself.
     syncTentenBareHover()
@@ -7076,6 +7243,7 @@ window.addEventListener(
       renderer.setPointer(event.clientX, event.clientY)
       renderer.flushPointer()
     }
+    if (notebookTakes(event)) return
     rekeyForHover(event)
   },
   true
@@ -7084,10 +7252,91 @@ window.addEventListener(
 window.addEventListener(
   'mousemove',
   (event) => {
-    if (isRealPointer(event)) rekeyForHover(event)
+    if (!isRealPointer(event)) return void notebookTakesReplay(event)
+    if (notebookTakes(event)) {
+      // What else follows the mouse over the text still hears it.
+      renderer.setPointer(event.clientX, event.clientY)
+      holdAutoScan()
+      controller.mouseActivity()
+      followRealMouse(event)
+      return
+    }
+    rekeyForHover(event)
   },
   true
 )
+// A click on a word (render.js `dispatchLookup`), which the engines take as a lookup of it.
+window.addEventListener(
+  'mousedown',
+  (event) => {
+    if (event.isTrusted || !event.shiftKey || controller.drivesLookups) return
+    if (notebook.scan(event.clientX, event.clientY, true, { now: true })) event.stopImmediatePropagation()
+  },
+  true
+)
+
+/**
+ * A real move over a Notebook term that would look its word up: the lookup is the Notebook's, of
+ * the whole term, and the engines never hear the move. The same moves look words up as for the
+ * engines: with the lookup key held (`rekeyForHover`'s button too), a pointer at rest with Look up
+ * on hover, any move where 10ten hovers by itself.
+ */
+function notebookTakes(event) {
+  if (controller.drivesLookups || state.regionSelecting) return false
+  const key = native.getSetting('overlayLookupKey')
+  const asking =
+    (event.buttons & ~lookupButtonsBit(key)) === 0 &&
+    (event[lookupKeyProperty(key)] ||
+      linuxHoldsKey(key) ||
+      (event.buttons & lookupButtonsBit(key)) !== 0 ||
+      (feedLookupButton && isLookupButton(key)) ||
+      tentenBareHover() ||
+      (feedHover && !hoverPaused && hoverLookup()))
+  const over = overPopupAt({ x: event.clientX, y: event.clientY })
+  if (over || !notebook.scan(event.clientX, event.clientY, asking)) return false
+  event.stopImmediatePropagation()
+  return true
+}
+
+/**
+ * Linux: whether the desktop says the lookup key is held. A Wayland surface without the keyboard
+ * gets its real moves without it, and host/linux-scan-input.js puts Shift back only on the kind of
+ * move the engine listens for: the other kind (Yomitan's `mousemove`), taken as a move without the
+ * key, called off the card the native feed had just asked for.
+ */
+function linuxHoldsKey(key) {
+  if (window.__KIMOCHI_PLATFORM__?.os !== 'linux') return false
+  const property = lookupKeyProperty(key)
+  if (property === 'shiftKey') return window.__linuxDictionaryShiftHeld === true
+  return lastPointerSample?.[property.replace('Key', '')] === true
+}
+
+/**
+ * Linux: Shift pressed with the pointer at rest. host/linux-scan-input.js repeats the last move
+ * for the engine, which on a Notebook term is the Notebook's like any other. Not the moves made
+ * here for the engine: the native feed has asked the Notebook about those already.
+ */
+function notebookTakesReplay(event) {
+  if (window.__KIMOCHI_PLATFORM__?.os !== 'linux' || window.__kimochiScanForwarding) return
+  if (controller.drivesLookups) return
+  if (replayIsStale(event)) event.stopImmediatePropagation()
+  else notebookTakes(event)
+}
+
+/**
+ * GNOME: whether that repeated move is from where the pointer no longer is. WebKitGTK does not say
+ * the pointer left for a pop-up, and the moves the Notebook took were never noted, so Shift pressed
+ * over a Notebook card looked up the game's text last passed, closing the card. The Shell's own
+ * samples say where the pointer is, and look the word up there themselves.
+ */
+function replayIsStale(event) {
+  const sample = lastPointerSample
+  if (!gnomeOverlay?.shared || !state.origin || typeof sample?.x !== 'number') return false
+  if (sample.blocked) return true
+  const local = toOverlayLocal(sample, state.origin)
+  // A pixel aside is the plain move that comes first (`kimochiPrime`).
+  return !local || Math.abs(local.x - event.clientX) > 2 || Math.abs(local.y - event.clientY) > 2
+}
 
 /** Whether the native feed's last sample said the pointer rests (`hover`, `state::HoverIntent`). */
 let feedHover = false
@@ -7259,6 +7508,12 @@ listenAtStartup('pointer', ({ payload }) => {
   // getComputedStyle + getBoundingClientRect reflows at up to 125 Hz right after updateProximity.
   let cachedWordRects = null
   const readCachedWordRects = () => (cachedWordRects ??= renderer.cachedHitRects({ x: 0, y: 0 }))
+  // Lit whole under the pointer, as the box it is in is.
+  notebook.hover(
+    armed && payload.over !== false && local && !payload.blocked && !controller.drivesLookups && !overPopupAt(local)
+      ? local
+      : null
+  )
   if (payload.over === false || !local || !armed) {
     renderer.clearPointer()
     if (payload.over === false || !local) {
@@ -7270,10 +7525,10 @@ listenAtStartup('pointer', ({ payload }) => {
   controller.pointer(local.x, local.y)
   // While the controller is reading, the pointer must not steer Yomitan: an idle mouse resting
   // somewhere else would otherwise close the controller's popup.
-  if (!state.yomitan.ready || controller.drivesLookups) return
+  if (controller.drivesLookups) return
   // Hover lookup: a resting pointer looks up as if the lookup key were held (not over a pop-up).
   syncHoverPause(payload, readCachedWordRects)
-  syncTentenBareHover()
+  if (state.yomitan.ready) syncTentenBareHover()
   const scanned = withHoverKey(
     payload,
     hoverLookup() && !hoverPaused && !tentenBareHover(),
@@ -7281,6 +7536,17 @@ listenAtStartup('pointer', ({ payload }) => {
     overPopupAt(local)
   )
   const init = scanPointerInit(scanned, local, performance.now() - lastRealPointer, lastRealModifiers)
+  // On a Notebook term the lookup is the Notebook's, of all of it, with any engine and with none.
+  if (init && !overPopupAt(local)) {
+    const asking =
+      !scanned.down && (init[lookupKeyProperty(native.getSetting('overlayLookupKey'))] || tentenBareHover())
+    if (notebook.scan(local.x, local.y, asking)) {
+      lastScanShift = Boolean(init.shiftKey)
+      noteScanFeed(payload, true)
+      return
+    }
+  }
+  if (!state.yomitan.ready) return
   // Over Yomitan's own popup the sample is the popup's: its scanner opens a nested popup for the
   // word under it. The page's scanner would only ignore it.
   if (init && !extensionHosted && replayPopupPointer?.(livePopups, local.x, local.y, init)) {
@@ -7378,7 +7644,8 @@ startupListeners.push(
 )
 let mouseMoveHoldFrame = null
 let lastMouseMove = null
-window.addEventListener('mousemove', (event) => {
+window.addEventListener('mousemove', followRealMouse)
+function followRealMouse(event) {
   // Real moves only (synthetic moves dispatched for extension engines are already handled above),
   // coalesced to once per frame using cached word rects to prevent per-move layout thrashing.
   if (!isRealPointer(event)) return
@@ -7394,7 +7661,21 @@ window.addEventListener('mousemove', (event) => {
     if (lookupOnHover && state.origin && lastMouseMove && !layerPopupPointerInside)
       checkPopupLeave({ x: state.origin.x + lastMouseMove.x, y: state.origin.y + lastMouseMove.y })
   })
-})
+}
+startupListeners.push(
+  notebook.ready,
+  // A Notebook card asks this window's engine about its text (PopoverApp.tsx): the word at the
+  // start of some of it, then a lookup of that word beside the card.
+  native.listen('notebook:dictionary', ({ payload }) => {
+    if (payload?.op === 'lookup')
+      return void lookUpFromCard(payload).catch((error) =>
+        log({ check: 'notebook-card-lookup-failed', error: String(error?.message ?? error) })
+      )
+    void firstWordOf(String(payload?.text ?? ''))
+      .catch(() => null)
+      .then((word) => window.__TAURI__.event.emit('notebook:dictionary-answer', { id: payload?.id, word }))
+  })
+)
 
 startupListeners.push(
   native.listen('gnome-popup-dismiss', () => {
@@ -7508,6 +7789,25 @@ window.kimochiOverlay = {
   state
 }
 
+/**
+ * Read along in GNOME's controller host stopped on a Notebook term (gnome-notebook.js): its card
+ * opens beside it, with the term marked here, where the text is drawn. Rectangles in desktop points.
+ */
+async function openGnomeNotebookTerm({ entryId, text, sentence, rect, at }) {
+  const { origin } = state
+  if (!origin) return false
+  // The host's lookups are the pop-up host's own, which this window's engine cannot close.
+  await window.__TAURI__.event.emit('gnome-controller-popup-close')
+  const drawn = notebook.at(at.x - origin.x, at.y - origin.y)
+  return notebook.lookUp({
+    ...(drawn?.entryId === entryId ? drawn : {}),
+    entryId,
+    text,
+    sentence,
+    rect: { left: rect.x - origin.x, top: rect.y - origin.y, width: rect.width, height: rect.height }
+  })
+}
+
 // GNOME hosts the unchanged controller UI in a bounded own window. The OCR
 // coordinator still owns scanning, settings, and the one dictionary backend.
 if (window.__KIMOCHI_PLATFORM__?.os === 'linux') {
@@ -7529,7 +7829,8 @@ if (window.__KIMOCHI_PLATFORM__?.os === 'linux') {
               overlayStyle: setting('overlayStyle'),
               radialMenuColor: setting('radialMenuColor'),
               radialMenuBase: setting('radialMenuBase'),
-              appearance: setting('appearance')
+              appearance: setting('appearance'),
+              language: setting('language')
             }
           }
           break
@@ -7567,6 +7868,10 @@ if (window.__KIMOCHI_PLATFORM__?.os === 'linux') {
           if (p.apiAction !== 'parseText') throw new Error('Invalid dictionary action')
           if (!extensionApi) throw new Error('Word splitting needs Yomitan; using the segmenter')
           result = await extensionApi(p.apiAction, p.params)
+          break
+        case 'notebook':
+          if (p.op === 'leave') notebook.dismiss()
+          else result = await openGnomeNotebookTerm(p)
           break
         case 'text':
           await setOverlayText(Boolean(p.visible))
