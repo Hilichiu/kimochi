@@ -8,6 +8,8 @@ Headings inside a version are optional: `### Added`, `### Changed`, `### Fixed`,
 
 ## [Unreleased]
 
+## [1.5.5] - 2026-12-23
+
 - **Settings** is quicker to read: descriptions on every page are much shorter and to the point. Nothing about how the settings work has changed
 - New **Underline Notebook entries** setting in Settings → Overlay → Overlay appearance. Turn it off to hide the underlines on the overlay and in the full-screen dictionary; pointing at a Notebook name or term still opens its card. Thanks to Hilichiu for the idea and the code!
 - Pointing at a **Notebook** name or term on the overlay no longer draws a box around it. It's now marked like any other word: with Hover card appearance set to Transparent, it's outlined only while it's being looked up, and only if **Outline the word being looked up** is on. Thanks to Hilichiu for the report and the code!
