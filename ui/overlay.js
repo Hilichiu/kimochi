@@ -1075,6 +1075,7 @@ controller = createController({
   ringColor: () => radialMenuColorOf(setting('radialMenuColor'), setting('overlayStyle')),
   ringBase: () => radialBaseVars(setting('radialMenuBase')),
   highlightColor: () => overlayStyleOf(setting('overlayStyle')).color,
+  notebookUnderlines: () => native.getSetting('overlayNotebookUnderlines') !== false,
   // Gaming Mode reads the Deck's own controller. Paused Steam lets it fall back to its keyboard
   // and mouse "lizard" mode, whose arrow keys would move the outline a second time.
   padOnly: () => window.__KIMOCHI_PLATFORM__?.os === 'linux' && nativeGamescope,
@@ -6746,6 +6747,7 @@ function applyOverlayStyle() {
     theme: resolveOverlayCardAppearance(style, setting('appearance'), systemDark.matches)
   })
   notebook.setColor(style.color)
+  notebook.setUnderlines(native.getSetting('overlayNotebookUnderlines') !== false)
 }
 applyOverlayStyle()
 systemDark.addEventListener('change', applyOverlayStyle)
@@ -6796,7 +6798,7 @@ await native.watchSettings((key) => {
     syncHints()
     syncTentenBareHover()
   }
-  if (key === 'overlayStyle' || key === 'appearance') {
+  if (key === 'overlayStyle' || key === 'appearance' || key === 'overlayNotebookUnderlines') {
     applyOverlayStyle()
     // The hint bar shows only while something is drawn (the card follows in `draw`, below).
     syncHints()
